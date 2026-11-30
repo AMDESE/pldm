@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <string>
+#include <system_error>
 #include <variant>
 #include <vector>
 
@@ -24,6 +25,7 @@ using CacheManagerIface = sdbusplus::server::object_t<
 using APCBValue = std::variant<int64_t, std::string>;
 using APCBEntry = std::map<std::string, APCBValue>;
 using APCBDataTableType = std::map<std::string, APCBEntry>;
+using PPRDataTableType = std::map<std::string, std::string>;
 
 class CacheManagerObject : public CacheManagerIface
 {
@@ -32,6 +34,7 @@ class CacheManagerObject : public CacheManagerIface
         CacheManagerIface(bus, path)
     {
         loadAPCBDataTableFromDisk();
+        loadPPRDataTableFromDisk();
     }
 
     /**
@@ -51,6 +54,21 @@ class CacheManagerObject : public CacheManagerIface
 
         this->apcbDataTable(table);
         persistAPCBDataTableToDisk(table);
+    }
+
+    void updatePPRDataTable(const std::string& uuid,
+                            const nlohmann::json& parsedPayload)
+    {
+        if (!parsedPayload.is_object())
+        {
+            throw std::runtime_error(
+                "DramBootTimePPR payload is not a JSON object");
+        }
+
+        auto table = this->pprDataTable();
+        table[uuid] = parsedPayload.dump();
+        this->pprDataTable(table);
+        persistPPRDataTableToDisk(table);
     }
 
     static nlohmann::json apcbEntryToJson(const APCBEntry& entry)
@@ -94,6 +112,36 @@ class CacheManagerObject : public CacheManagerIface
         }
     }
 
+    void loadPPRDataTableFromDisk()
+    {
+        std::ifstream inFile(pprPersistFile);
+        if (!inFile.is_open())
+        {
+            info("RDE: PPR persistence file does not exist yet: {FILE}",
+                 "FILE", pprPersistFile);
+            this->pprDataTable(PPRDataTableType{});
+            return;
+        }
+
+        try
+        {
+            nlohmann::json j = nlohmann::json::object();
+            inFile >> j;
+
+            PPRDataTableType table = jsonToPPRDataTable(j);
+            this->pprDataTable(table);
+
+            info("RDE: Restored PPRDataTable from {FILE}", "FILE",
+                 pprPersistFile);
+        }
+        catch (const std::exception& e)
+        {
+            error("RDE: Failed to restore PPRDataTable from {FILE}: {ERR}",
+                  "FILE", pprPersistFile, "ERR", e.what());
+            this->pprDataTable(PPRDataTableType{});
+        }
+    }
+
     /**
      * @brief Implementation for CreateCache
      * Manually create a cache entry for a specific RDE device.
@@ -122,6 +170,45 @@ class CacheManagerObject : public CacheManagerIface
   private:
     static constexpr const char* apcbPersistFile =
         "/var/lib/pldm/apcb_data_table.json";
+    static constexpr const char* pprPersistFile =
+        "/var/lib/pldm/ppr_data_table.json";
+
+    // Write to a temp file and rename it over the target so a crash or power
+    // loss mid-write never leaves a truncated table behind.
+    static bool writeJsonAtomically(const char* path, const nlohmann::json& j)
+    {
+        const std::string tmpPath = std::string(path) + ".tmp";
+        {
+            std::ofstream outFile(tmpPath, std::ios::trunc);
+            if (!outFile.is_open())
+            {
+                error("RDE: Failed to open temp persistence file {FILE}",
+                      "FILE", tmpPath);
+                return false;
+            }
+            outFile << j.dump(4) << std::endl;
+            outFile.flush();
+            if (!outFile)
+            {
+                error("RDE: Failed to write temp persistence file {FILE}",
+                      "FILE", tmpPath);
+                std::error_code ec;
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+        }
+
+        std::error_code ec;
+        std::filesystem::rename(tmpPath, path, ec);
+        if (ec)
+        {
+            error("RDE: Failed to rename {TMP} to {FILE}: {ERR}", "TMP",
+                  tmpPath, "FILE", path, "ERR", ec.message());
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+        return true;
+    }
 
     bool persistAPCBDataTableToDisk(const APCBDataTableType& table)
     {
@@ -129,16 +216,11 @@ class CacheManagerObject : public CacheManagerIface
         {
             std::filesystem::create_directories("/var/lib/pldm");
 
-            std::ofstream outFile(apcbPersistFile);
-            if (!outFile.is_open())
+            nlohmann::json j = apcbDataTableToJson(table);
+            if (!writeJsonAtomically(apcbPersistFile, j))
             {
-                error("RDE: Failed to open APCB persistence file {FILE}",
-                      "FILE", apcbPersistFile);
                 return false;
             }
-
-            nlohmann::json j = apcbDataTableToJson(table);
-            outFile << j.dump(4) << std::endl;
 
             info("RDE: Persisted APCBDataTable to {FILE}",
                  "FILE", apcbPersistFile);
@@ -148,6 +230,55 @@ class CacheManagerObject : public CacheManagerIface
         {
             error("RDE: Failed to persist APCBDataTable: {ERR}",
                   "ERR", e.what());
+            return false;
+        }
+    }
+
+    static PPRDataTableType jsonToPPRDataTable(const nlohmann::json& j)
+    {
+        PPRDataTableType table;
+        if (!j.is_object())
+        {
+            throw std::runtime_error("Persisted PPR table JSON is not an object");
+        }
+        for (const auto& [uuid, value] : j.items())
+        {
+            table[uuid] = value.is_string() ? value.get<std::string>()
+                                            : value.dump();
+        }
+        return table;
+    }
+
+    static nlohmann::json pprDataTableToJson(const PPRDataTableType& table)
+    {
+        nlohmann::json j = nlohmann::json::object();
+        for (const auto& [uuid, document] : table)
+        {
+            j[uuid] = nlohmann::json::parse(document);
+        }
+        return j;
+    }
+
+    bool persistPPRDataTableToDisk(const PPRDataTableType& table)
+    {
+        try
+        {
+            std::filesystem::create_directories("/var/lib/pldm");
+
+            nlohmann::json j = pprDataTableToJson(table);
+            if (!writeJsonAtomically(pprPersistFile, j))
+            {
+                return false;
+            }
+
+            info("RDE: Persisted PPRDataTable to {FILE}", "FILE",
+                 pprPersistFile);
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            error("RDE: Failed to persist PPRDataTable: {ERR}", "ERR",
+                  e.what());
             return false;
         }
     }

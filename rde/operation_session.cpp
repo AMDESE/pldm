@@ -410,7 +410,7 @@ void OperationSession::doOperationInit()
         error("Failed to send request OperationInit EID '{EID}', RC '{RC}'",
               "EID", eid_, "RC", rc);
 #ifdef OEM_AMD
-        if (dev->getAPCBTokenCache(oipInfo))
+        if (dev->getAPCBTokenCache(oipInfo) || dev->getPPRDataCache(oipInfo))
         {
             dev->getInstanceIdDb().free(eid_, instanceId);
             return;
@@ -456,7 +456,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
         error("Null PLDM response received from endpoint ID {EID}", "EID",
               eid_);
 #ifdef OEM_AMD
-        if (dev->getAPCBTokenCache(oipInfo))
+        if (dev->getAPCBTokenCache(oipInfo) || dev->getPPRDataCache(oipInfo))
         {
             return;
         }
