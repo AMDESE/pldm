@@ -189,8 +189,15 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     void sendBiosGetCommand();
 
     /**
-     * @brief Complete Token READ from APCBDataTable via TaskUpdated (no host PLDM).
-     * @return true if cached APCB data was emitted for this operation.
+     * @brief READ one cached RDE record (Token or DramBootTimePPR).
+     * @return true if the operation was started.
+     */
+    bool sendRecordGetCommand(const std::string& subURI);
+
+    /**
+     * @brief Complete Token or DramBootTimePPR READ from the cached data
+     *        table via TaskUpdated (no host PLDM).
+     * @return true if cached data was emitted for this operation.
      */
     bool getAPCBTokenCache(const OperationInfo& opInfo);
 
@@ -330,6 +337,11 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
      */
     static constexpr const char* SocConfigurationTokenURI =
         "Oem/AMD/SocConfiguration/Token";
+    /**
+     * @brief URI for DramBootTimePPR (RDE resource id 3)
+     */
+    static constexpr const char* DramBootTimePPRURI =
+        "Oem/AMD/DramBootTimePPR";
 #endif
     /**
      * @brief Constructs schema resource payload based on discovered resources.
@@ -391,6 +403,8 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     // Deferred TaskUpdated signals, keyed by operation ID
     std::map<uint32_t, std::unique_ptr<sdeventplus::source::Defer>>
         deferredTaskSignals_;
+    // Sub-URI of the in-flight BIOS/PPR prefetch GET
+    std::string biosGetSubURI_;
 #endif
     bool shuttingDown_ = false;
 };

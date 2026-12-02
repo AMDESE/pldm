@@ -176,38 +176,57 @@ bool Device::shouldDeferOperation(const OperationInfo& oipInfo)
 bool Device::getAPCBTokenCache(
     const OperationInfo& opInfo)
 {
-    if (opInfo.operationType != OperationType::READ ||
-        opInfo.targetURI != SocConfigurationTokenURI)
+    const bool isToken = opInfo.targetURI == SocConfigurationTokenURI;
+    const bool isPpr = opInfo.targetURI == DramBootTimePPRURI;
+    if (opInfo.operationType != OperationType::READ || (!isToken && !isPpr))
     {
         return false;
     }
 
     if (!cacheManager_)
     {
-        error("RDE: cacheManager_ is null, cannot serve Token GET from APCB");
+        error("RDE: cacheManager_ is null, cannot serve cached record GET");
         return false;
     }
 
-    const APCBDataTableType table = cacheManager_->apcbDataTable();
-    auto entryIt = table.find(deviceUUID());
-    if (entryIt == table.end() || entryIt->second.empty())
+    const char* tableName = isPpr ? "PPRDataTable" : "APCBDataTable";
+    const char* recordName =
+        isPpr ? "DramBootTimePPR" : "SocConfiguration Token";
+    std::string payload;
+    if (isPpr)
     {
-        info(
-            "RDE: No APCBDataTable entry for UUID={UUID}, cannot serve cached Token GET",
-            "UUID", deviceUUID());
-        return false;
+        const PPRDataTableType table = cacheManager_->pprDataTable();
+        auto entryIt = table.find(deviceUUID());
+        if (entryIt == table.end() || entryIt->second.empty())
+        {
+            info(
+                "RDE: No {TABLE} entry for UUID={UUID}, cannot serve cached {RECORD} GET",
+                "TABLE", tableName, "UUID", deviceUUID(), "RECORD", recordName);
+            return false;
+        }
+        payload = entryIt->second;
     }
-
-    const std::string payload =
-        CacheManagerObject::apcbEntryToJson(entryIt->second).dump();
+    else
+    {
+        const APCBDataTableType table = cacheManager_->apcbDataTable();
+        auto entryIt = table.find(deviceUUID());
+        if (entryIt == table.end() || entryIt->second.empty())
+        {
+            info(
+                "RDE: No {TABLE} entry for UUID={UUID}, cannot serve cached {RECORD} GET",
+                "TABLE", tableName, "UUID", deviceUUID(), "RECORD", recordName);
+            return false;
+        }
+        payload = CacheManagerObject::apcbEntryToJson(entryIt->second).dump();
+    }
 
     std::weak_ptr<Device> weakSelf = weak_from_this();
     const std::string taskPath = opInfo.opTaskPath;
     const uint32_t operationID = opInfo.operationID;
 
     deferredApcbTaskSignal_ = std::make_unique<sdeventplus::source::Defer>(
-        event_, [weakSelf, taskPath, operationID,
-                 payload](sdeventplus::source::EventBase&) mutable {
+        event_, [weakSelf, taskPath, operationID, payload, recordName,
+                 tableName](sdeventplus::source::EventBase&) mutable {
             auto self = weakSelf.lock();
             if (!self)
             {
@@ -222,19 +241,21 @@ bool Device::getAPCBTokenCache(
             if (signalRc != PLDM_SUCCESS)
             {
                 error(
-                    "RDE: Failed to emit deferred cached Token GET TaskUpdated for OID={OID}",
+                    "RDE: Failed to emit deferred cached record GET TaskUpdated for OID={OID}",
                     "OID", operationID);
                 return;
             }
 
             info(
-                "RDE: Served SocConfiguration Token GET from APCBDataTable (deferred), UUID={UUID}, OID={OID}",
-                "UUID", self->deviceUUID(), "OID", operationID);
+                "RDE: Served {RECORD} GET from {TABLE} (deferred), UUID={UUID}, OID={OID}",
+                "RECORD", recordName, "TABLE", tableName, "UUID",
+                self->deviceUUID(), "OID", operationID);
         });
 
     info(
-        "RDE: Scheduling APCBDataTable Token GET response for UUID={UUID}, OID={OID}",
-        "UUID", deviceUUID(), "OID", opInfo.operationID);
+        "RDE: Scheduling {TABLE} {RECORD} GET response for UUID={UUID}, OID={OID}",
+        "TABLE", tableName, "RECORD", recordName, "UUID", deviceUUID(), "OID",
+        opInfo.operationID);
     return true;
 }
 
@@ -298,15 +319,18 @@ bool Device::canCacheOperation(const OperationInfo& opInfo) const
         return false;
     }
 
-    if (opInfo.operationType == OperationType::READ &&
-        opInfo.targetURI == SocConfigurationTokenURI)
+    const bool isCachedRecord = opInfo.targetURI == SocConfigurationTokenURI ||
+                                opInfo.targetURI == DramBootTimePPRURI;
+
+    // Token and DramBootTimePPR READ are served from their data tables.
+    if (opInfo.operationType == OperationType::READ && isCachedRecord)
     {
         return false;
     }
 
-    // Don't cache BIOS zero length command
-    if (opInfo.targetURI == SocConfigurationTokenURI &&
-        opInfo.payload.empty() && opInfo.operationType == OperationType::UPDATE)
+    // Don't cache the BIOS zero-length command, or an empty PPR update.
+    if (isCachedRecord && opInfo.payload.empty() &&
+        opInfo.operationType == OperationType::UPDATE)
     {
         return false;
     }
@@ -820,7 +844,14 @@ void Device::handleBiosGetTaskSignal(
                 if (!cacheManager_)
                 {
                     error(
-                        "RDE BIOS GET: cacheManager_ is null, cannot update APCBDataTable");
+                        "RDE BIOS GET: cacheManager_ is null, cannot update record cache");
+                }
+                else if (biosGetSubURI_ == DramBootTimePPRURI)
+                {
+                    cacheManager_->updatePPRDataTable(deviceUUID(),
+                                                      parsedPayload);
+                    info("RDE PPR GET: PPRDataTable updated for UUID={UUID}",
+                         "UUID", deviceUUID());
                 }
                 else
                 {
@@ -839,8 +870,25 @@ void Device::handleBiosGetTaskSignal(
 
         biosGetTaskUpdatedMatch_.reset();
 
-        sendBiosZeroLengthCommand();
+        if (biosGetSubURI_ == DramBootTimePPRURI)
+        {
+            sendBiosZeroLengthCommand();
+        }
+        else
+        {
+            sendRecordGetCommand(DramBootTimePPRURI);
+        }
 
+        return;
+    }
+
+    if (biosGetSubURI_ == DramBootTimePPRURI && *completionCode == 8)
+    {
+        error(
+            "RDE PPR GET: Failed OID={OID}, continuing to BIOS zero length command",
+            "OID", operationID);
+        biosGetTaskUpdatedMatch_.reset();
+        sendBiosZeroLengthCommand();
         return;
     }
 
@@ -850,6 +898,25 @@ void Device::handleBiosGetTaskSignal(
 
 void Device::sendBiosGetCommand()
 {
+    sendRecordGetCommand(SocConfigurationTokenURI);
+}
+
+bool Device::sendRecordGetCommand(const std::string& subURI)
+{
+    biosGetSubURI_ = subURI;
+    bool started = false;
+    auto finish = [&]() {
+        if (!started && subURI == DramBootTimePPRURI)
+        {
+            biosGetTaskUpdatedMatch_.reset();
+            info(
+                "RDE PPR GET: did not start for UUID={UUID}, sending BIOS zero length command",
+                "UUID", deviceUUID());
+            sendBiosZeroLengthCommand();
+        }
+        return started;
+    };
+
     std::string processorURI = loadProcessorURI(deviceUUID());
     auto payloadBuffer = std::make_shared<std::string>();
 
@@ -858,7 +925,7 @@ void Device::sendBiosGetCommand()
         info(
             "RDE Cache Replay: Device UUID={UUID} not found in rde_device_metadata.json, skipping BIOS zero length command",
             "UUID", deviceUUID());
-        return;
+        return finish();
     }
 
     if (!manager_)
@@ -866,7 +933,7 @@ void Device::sendBiosGetCommand()
         error(
             "RDE Cache Replay: Manager not set, cannot send BIOS get command for UUID={UUID}",
             "UUID", deviceUUID());
-        return;
+        return finish();
     }
 
     try
@@ -877,11 +944,10 @@ void Device::sendBiosGetCommand()
             error(
                 "RDE Cache Replay: Failed to generate operation ID for BIOS get command, UUID={UUID}",
                 "UUID", deviceUUID());
-            return;
+            return finish();
         }
 
         OperationType operationType = OperationType::READ;
-        std::string subURI = SocConfigurationTokenURI;
         std::string payload = "";
         PayloadFormatType payloadFormat = PayloadFormatType::Inline;
         EncodingFormatType encodingType = EncodingFormatType::JSON;
@@ -889,9 +955,9 @@ void Device::sendBiosGetCommand()
         if (sessionID.empty())
         {
             error(
-                "RDE Cache Replay: Cannot find session ID for BIOS zero length command, UUID={UUID}",
+                "RDE Cache Replay: Cannot find session ID for record GET, UUID={UUID}",
                 "UUID", deviceUUID());
-            return;
+            return finish();
         }
 
         std::string taskPathStr = "/xyz/openbmc_project/RDE/OperationTask/" +
@@ -926,23 +992,25 @@ void Device::sendBiosGetCommand()
         if (!opSession_)
         {
             error(
-                "RDE Cache Replay: Failed to create OperationSession for BIOS GET command, UUID={UUID}",
-                "UUID", deviceUUID());
+                "RDE Cache Replay: Failed to create OperationSession for record GET, UUID={UUID}, URI={URI}",
+                "UUID", deviceUUID(), "URI", subURI);
 
-            return;
+            return finish();
         }
 
         info(
-            "RDE Cache Replay: Sending BIOS GET command for UUID={UUID}, OperationID={OID}",
-            "UUID", deviceUUID(), "OID", operationID);
+            "RDE Cache Replay: Sending record GET for UUID={UUID}, URI={URI}, OperationID={OID}",
+            "UUID", deviceUUID(), "URI", subURI, "OID", operationID);
         opSession_->doOperationInit();
+        started = true;
     }
     catch (const std::exception& e)
     {
         error(
-            "RDE Cache Replay: Failed to send BIOS GET command for UUID={UUID}: {MSG}",
-           "UUID", deviceUUID(), "MSG", e.what());
+            "RDE Cache Replay: Failed to send record GET for UUID={UUID}, URI={URI}: {MSG}",
+            "UUID", deviceUUID(), "URI", subURI, "MSG", e.what());
     }
+    return finish();
 }
 
 void Device::sendBiosZeroLengthCommand()
