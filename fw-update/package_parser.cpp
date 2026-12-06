@@ -9,6 +9,9 @@
 #include <xyz/openbmc_project/Common/error.hpp>
 
 #include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 
 PHOSPHOR_LOG2_USING;
@@ -353,23 +356,51 @@ void PackageParserV1::parse(const std::vector<uint8_t>& pkgHdr,
     validatePkgTotalSize(pkgSize);
 }
 
+namespace
+{
+
+// PLDM firmware update package header identifiers, one per package header
+// format revision. See DSP0267 Table 3 (PLDM Firmware Package Header),
+// PackageHeaderIdentifier. The UUIDs are listed in the byte order used by the
+// spec (big endian, per the UUID field note).
+const PackageHeaderDesc hdrIdentifier[PLDM_FWUP_REV_COUNTS] = {
+    {{0xF0, 0x18, 0x87, 0x8C, 0xCB, 0x7D, 0x49, 0x43, 0x98, 0x00, 0xA0, 0x2F,
+      0x05, 0x9A, 0xCA, 0x02},
+     REV_1_0, true, "1.0.0"},
+    {{0x12, 0x44, 0xD2, 0x64, 0x8D, 0x7D, 0x47, 0x18, 0xA0, 0x30, 0xFC, 0x8A,
+      0x56, 0x58, 0x7D, 0x5A},
+     REV_1_1, false, "1.1.0"},
+    {{0x31, 0x19, 0xCE, 0x2F, 0xE8, 0x0A, 0x4A, 0x99, 0xAF, 0x6D, 0x46, 0xF8,
+      0xB1, 0x21, 0xF6, 0xBF},
+     REV_1_2, false, "1.2.0"},
+    {{0x7B, 0x29, 0x1C, 0x99, 0x6D, 0xB6, 0x42, 0x08, 0x80, 0x1B, 0x02, 0x02,
+      0x6E, 0x46, 0x3C, 0x78},
+     REV_1_3, true, "1.3.0"},
+};
+
+} // namespace
+
+bool isPldmPackageFile(const std::filesystem::path& filePath)
+{
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file)
+    {
+        return false;
+    }
+
+    std::array<uint8_t, PLDM_FWUP_UUID_LENGTH> uuid{};
+    if (!file.read(reinterpret_cast<char*>(uuid.data()), uuid.size()))
+    {
+        return false;
+    }
+
+    return std::ranges::any_of(hdrIdentifier, [&uuid](const auto& desc) {
+        return uuid == desc.identifier;
+    });
+}
+
 std::unique_ptr<PackageParser> parsePkgHeader(std::vector<uint8_t>& pkgData)
 {
-    const PackageHeaderDesc hdrIdentifier[PLDM_FWUP_REV_COUNTS] = {
-        {{0xF0, 0x18, 0x87, 0x8C, 0xCB, 0x7D, 0x49, 0x43, 0x98, 0x00, 0xA0,
-          0x2F, 0x05, 0x9A, 0xCA, 0x02},
-         REV_1_0, true, "1.0.0"},
-        {{0x12, 0x44, 0xD2, 0x64, 0x8D, 0x7D, 0x47, 0x18, 0xA0, 0x30, 0xFC,
-          0x8A, 0x56, 0x58, 0x7D, 0x5A},
-         REV_1_1, false, "1.1.0"},
-        {{0x31, 0x19, 0xCE, 0x2F, 0xE8, 0x0A, 0x4A, 0x99, 0xAF, 0x6D, 0x46,
-          0xF8, 0xB1, 0x21, 0xF6, 0xBF},
-         REV_1_2, false, "1.2.0"},
-        {{0x7B, 0x29, 0x1C, 0x99, 0x6D, 0xB6, 0x42, 0x08, 0x80, 0x1B, 0x02,
-          0x02, 0x6E, 0x46, 0x3C, 0x78},
-         REV_1_3, true, "1.3.0"},
-    };
-
     pldm_package_header_information pkgHeader{};
     variable_field pkgVersion{};
     auto rc = decode_pldm_package_header_info(pkgData.data(), pkgData.size(),

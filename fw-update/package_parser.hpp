@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -192,6 +193,19 @@ class PackageParserV1 final : public PackageParser
 
     virtual void parse(const std::vector<uint8_t>& pkgHdr, uintmax_t pkgSize);
 };
+
+/** @brief Check whether a file starts with a PLDM package header identifier
+ *
+ *  Reads the first PLDM_FWUP_UUID_LENGTH bytes of the file and compares them
+ *  with the package header UUIDs of the known package format revisions. The
+ *  header is not parsed or validated.
+ *
+ *  @param[in] filePath - path of the file to check
+ *
+ *  @return true if the file starts with a known PLDM package header UUID;
+ *          false if it does not, or it cannot be opened or is too short
+ */
+bool isPldmPackageFile(const std::filesystem::path& filePath);
 
 /** @brief Parse the package header information
  *
