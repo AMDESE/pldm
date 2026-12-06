@@ -114,7 +114,7 @@ DeviceUpdater::DeviceUpdater(
 
 void DeviceUpdater::startFwUpdateFlow()
 {
-    info("startFwUpdateFlow");
+    info("startFwUpdateFlow for endpoint ID '{EID}'", "EID", eid);
     auto instanceIdResult = updateManager->instanceIdDb.next(eid);
     if (!instanceIdResult)
     {
@@ -175,7 +175,7 @@ void DeviceUpdater::startFwUpdateFlow()
 void DeviceUpdater::requestUpdate(mctp_eid_t eid, const pldm_msg* response,
                                   size_t respMsgLen)
 {
-    info("requestUpdate");
+    info("requestUpdate for endpoint ID '{EID}'", "EID", eid);
     if (response == nullptr || !respMsgLen)
     {
         // Handle error scenario
@@ -217,7 +217,7 @@ void DeviceUpdater::requestUpdate(mctp_eid_t eid, const pldm_msg* response,
 
 void DeviceUpdater::sendPassCompTableRequest(size_t offset)
 {
-    info("sendPassCompTableRequest");
+    info("sendPassCompTableRequest for endpoint ID '{EID}'", "EID", eid);
     pldmRequest.reset();
 
     auto instanceIdResult = updateManager->instanceIdDb.next(eid);
@@ -249,8 +249,8 @@ void DeviceUpdater::sendPassCompTableRequest(size_t offset)
     if (offset >= applicableComponents.size())
     {
         error(
-            "PassComponentTable offset '{OFFSET}' out of range for applicable components size '{SIZE}'",
-            "OFFSET", offset, "SIZE", applicableComponents.size());
+            "PassComponentTable offset '{OFFSET}' out of range for applicable components size '{SIZE}' for endpoint ID '{EID}'",
+            "OFFSET", offset, "SIZE", applicableComponents.size(), "EID", eid);
         updateManager->updateDeviceCompletion(eid, false);
         return;
     }
@@ -258,8 +258,8 @@ void DeviceUpdater::sendPassCompTableRequest(size_t offset)
     if (compIndex >= compImageInfos.size())
     {
         error(
-            "Applicable component index '{COMP_INDEX}' out of range for component image count '{COUNT}'",
-            "COMP_INDEX", compIndex, "COUNT", compImageInfos.size());
+            "Applicable component index '{COMP_INDEX}' out of range for component image count '{COUNT}' for endpoint ID '{EID}'",
+            "COMP_INDEX", compIndex, "COUNT", compImageInfos.size(), "EID", eid);
         updateManager->updateDeviceCompletion(eid, false);
         return;
     }
@@ -333,7 +333,7 @@ void DeviceUpdater::sendPassCompTableRequest(size_t offset)
 void DeviceUpdater::passCompTable(mctp_eid_t eid, const pldm_msg* response,
                                   size_t respMsgLen)
 {
-    info("passCompTable");
+    info("passCompTable for endpoint ID '{EID}'", "EID", eid);
     if (response == nullptr || !respMsgLen)
     {
         // Handle error scenario
@@ -393,7 +393,7 @@ void DeviceUpdater::passCompTable(mctp_eid_t eid, const pldm_msg* response,
 
 void DeviceUpdater::sendUpdateComponentRequest(size_t offset)
 {
-    info("sendUpdateComponentRequest");
+    info("sendUpdateComponentRequest for endpoint ID '{EID}'", "EID", eid);
     pldmRequest.reset();
     auto instanceIdResult = updateManager->instanceIdDb.next(eid);
     if (!instanceIdResult)
@@ -436,8 +436,8 @@ void DeviceUpdater::sendUpdateComponentRequest(size_t offset)
     compVerStrInfo.ptr = reinterpret_cast<const uint8_t*>(compVersion.data());
     compVerStrInfo.length = static_cast<uint8_t>(compVersion.size());
 
-    info("sendUpdateComponentRequest version '{COMPONENT_VERSION}'",
-         "COMPONENT_VERSION", compVersion);
+    info("sendUpdateComponentRequest version '{COMPONENT_VERSION}' for endpoint ID '{EID}'",
+         "COMPONENT_VERSION", compVersion, "EID", eid);
 
     Request request(
         sizeof(pldm_msg_hdr) + sizeof(struct pldm_update_component_req) +
@@ -478,7 +478,7 @@ void DeviceUpdater::sendUpdateComponentRequest(size_t offset)
 void DeviceUpdater::updateComponent(mctp_eid_t eid, const pldm_msg* response,
                                     size_t respMsgLen)
 {
-    info("updateComponent");
+    info("updateComponent for endpoint ID '{EID}'", "EID", eid);
     if (response == nullptr || !respMsgLen)
     {
         // Handle error scenario
@@ -621,8 +621,6 @@ Response DeviceUpdater::requestFwData(const pldm_msg* request,
     const auto& comp = compImageInfos[applicableComponents[componentIndex]];
     auto compOffset = std::get<5>(comp);
     auto compSize = std::get<6>(comp);
-    debug("Decoded fw request data at offset '{OFFSET}' and length '{LENGTH}' ",
-          "OFFSET", offset, "LENGTH", length);
     if (length < PLDM_FWUP_BASELINE_TRANSFER_SIZE || length > maxTransferSize)
     {
         rc = encode_request_firmware_data_resp(
@@ -713,6 +711,7 @@ Response DeviceUpdater::requestFwData(const pldm_msg* request,
 Response DeviceUpdater::transferComplete(const pldm_msg* request,
                                          size_t payloadLength)
 {
+    info("transferComplete for endpoint ID '{EID}'", "EID", eid);
     uint8_t completionCode = PLDM_SUCCESS;
     Response response(sizeof(pldm_msg_hdr) + sizeof(completionCode), 0);
     auto responseMsg = new (response.data()) pldm_msg;
@@ -748,6 +747,7 @@ Response DeviceUpdater::transferComplete(const pldm_msg* request,
     const auto& comp = compImageInfos[applicableComponents[componentIndex]];
     const auto& compVersion = std::get<7>(comp);
 
+    info("transferComplete version '{COMPONENT_VERSION}' for endpoint ID '{EID}'", "COMPONENT_VERSION", compVersion, "EID", eid);
     if (transferResult == PLDM_FWUP_TRANSFER_SUCCESS)
     {
         info(
@@ -781,6 +781,7 @@ Response DeviceUpdater::transferComplete(const pldm_msg* request,
 Response DeviceUpdater::verifyComplete(const pldm_msg* request,
                                        size_t payloadLength)
 {
+    info("verifyComplete for endpoint ID '{EID}'", "EID", eid);
     uint8_t completionCode = PLDM_SUCCESS;
     Response response(sizeof(pldm_msg_hdr) + sizeof(completionCode), 0);
     auto responseMsg = new (response.data()) pldm_msg;
@@ -849,6 +850,7 @@ Response DeviceUpdater::verifyComplete(const pldm_msg* request,
 Response DeviceUpdater::applyComplete(const pldm_msg* request,
                                       size_t payloadLength)
 {
+    info("applyComplete for endpoint ID '{EID}'", "EID", eid);
     uint8_t completionCode = PLDM_SUCCESS;
     Response response(sizeof(pldm_msg_hdr) + sizeof(completionCode), 0);
     auto responseMsg = new (response.data()) pldm_msg;
@@ -947,7 +949,7 @@ Response DeviceUpdater::applyComplete(const pldm_msg* request,
 
 void DeviceUpdater::sendActivateFirmwareRequest()
 {
-    info("sendActivateFirmwareRequest");
+    info("sendActivateFirmwareRequest for endpoint ID '{EID}'", "EID", eid);
     pldmRequest.reset();
     auto instanceIdResult = updateManager->instanceIdDb.next(eid);
     if (!instanceIdResult)
@@ -987,10 +989,10 @@ void DeviceUpdater::sendActivateFirmwareRequest()
             ? PLDM_ACTIVATE_SELF_CONTAINED_COMPONENTS
             : PLDM_NOT_ACTIVATE_SELF_CONTAINED_COMPONENTS;
     info(
-        "selfContainedActivationRequest: {ACTIVATION_REQUEST} (ACTIVATE_SELF={ACTIVATE_SELF} NOT_ACTIVATE_SELF={NOT_ACTIVATE_SELF})",
+        "selfContainedActivationRequest: {ACTIVATION_REQUEST} (ACTIVATE_SELF={ACTIVATE_SELF} NOT_ACTIVATE_SELF={NOT_ACTIVATE_SELF}) for endpoint ID '{EID}'",
         "ACTIVATION_REQUEST", selfContainedActivationRequest, "ACTIVATE_SELF",
         PLDM_ACTIVATE_SELF_CONTAINED_COMPONENTS, "NOT_ACTIVATE_SELF",
-        PLDM_NOT_ACTIVATE_SELF_CONTAINED_COMPONENTS);
+        PLDM_NOT_ACTIVATE_SELF_CONTAINED_COMPONENTS, "EID", eid);
     auto rc = encode_activate_firmware_req(
         instanceId, selfContainedActivationRequest, requestMsg,
         sizeof(pldm_activate_firmware_req));
@@ -1018,7 +1020,7 @@ void DeviceUpdater::sendActivateFirmwareRequest()
 void DeviceUpdater::activateFirmware(mctp_eid_t eid, const pldm_msg* response,
                                      size_t respMsgLen)
 {
-    info("activateFirmware");
+    info("activateFirmware for endpoint ID '{EID}'", "EID", eid);
     if (response == nullptr || !respMsgLen)
     {
         // Handle error scenario
