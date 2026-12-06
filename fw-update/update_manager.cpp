@@ -227,13 +227,11 @@ DeviceUpdaterInfos UpdateManager::associatePkgToDevices(
     {
         const auto& deviceIDDescriptors =
             std::get<Descriptors>(fwDeviceIDRecords[index]);
-        (void)deviceIDDescriptors;
         for (const auto& [eid, descriptors] : descriptorMap)
         {
-            (void)descriptors;
-            // TODO / FIXME - need to check if pldm image FD-descriptor data
-            // in types.hpp match reported by RM
-            if (1)
+            if (std::includes(descriptors.begin(), descriptors.end(), // superset
+                              deviceIDDescriptors.begin(),            // subset
+                              deviceIDDescriptors.end()))
             {
                 deviceUpdaterInfos.emplace_back(std::make_pair(eid, index));
                 const auto& applicableComponents =
