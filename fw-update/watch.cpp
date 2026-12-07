@@ -1,5 +1,8 @@
 #include "watch.hpp"
 
+#include "package_parser.hpp"
+
+#include <phosphor-logging/lg2.hpp>
 #include <sys/inotify.h>
 #include <unistd.h>
 
@@ -15,6 +18,7 @@ namespace pldm
 namespace fw_update
 {
 
+PHOSPHOR_LOG2_USING;
 using namespace std::string_literals;
 namespace fs = std::filesystem;
 
@@ -92,7 +96,18 @@ int Watch::callback(sd_event_source* /* s */, int fd, uint32_t revents,
         if ((event->mask & IN_CLOSE_WRITE) && !(event->mask & IN_ISDIR))
         {
             auto tarballPath = std::string{"/tmp/images"} + '/' + event->name;
-            static_cast<Watch*>(userdata)->imageCallback(tarballPath);
+            // The upload directory is shared with phosphor-software-manager,
+            // which handles the BMC, BIOS and other tarball images. Only PLDM
+            // packages are passed on. Other files are left in place.
+            if (isPldmPackageFile(tarballPath))
+            {
+                static_cast<Watch*>(userdata)->imageCallback(tarballPath);
+            }
+            else
+            {
+                info("Ignoring '{FILE}', it is not a PLDM fw update package",
+                     "FILE", tarballPath);
+            }
         }
 
         offset += offsetof(inotify_event, name) + event->len;
