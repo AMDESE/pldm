@@ -74,6 +74,14 @@ enum class OpState
     TimedOut            // Operation exceeded expected duration
 };
 
+/** @brief True when an RDE operation has reached a terminal OpState. */
+inline bool isTerminalOpState(OpState state)
+{
+    return state == OpState::OperationCompleted ||
+           state == OpState::OperationFailed ||
+           state == OpState::Cancelled || state == OpState::TimedOut;
+}
+
 /** @brief Log text "Name(N)" for an OpState / TaskUpdated return_code */
 inline std::string opStateToString(uint16_t state)
 {
