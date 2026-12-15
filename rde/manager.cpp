@@ -305,7 +305,9 @@ ObjectPath Manager::startRedfishOperation(
         operationID, operationType, targetURI,      deviceUUID, eid,
         payload,     payloadFormat, encodingFormat, sessionId,  taskPathStr};
 
-    // Launch the Redfish operation
+    // Launch the Redfish operation. Device enforces
+    // min(MCConcurrencySupport, DeviceConcurrencySupport) and emits
+    // OperationFailed + CANNOT_CREATE_OPERATION when the limit is hit.
     it->second.devicePtr->performRDEOperation(opInitInfo);
 
     return objPath;

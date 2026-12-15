@@ -67,6 +67,9 @@ inline std::string rdeOpTaskMatch(const std::string& objPath)
  * @class Device
  * @brief Represents a Redfish-capable device managed via D-Bus.
  */
+// Concurrency value meaning "unlimited" in NegotiateRedfishParameters.
+inline constexpr uint8_t kConcurrencyUnlimited = 0xFF;
+
 class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
 {
   public:
@@ -111,6 +114,28 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     void setManager(Manager* manager);
 
     Manager* getManager() const;
+
+    /**
+     * @brief Effective concurrency limit from NegotiateRedfishParameters.
+     *
+     * Returns min(MCConcurrencySupport, DeviceConcurrencySupport) per
+     * DSP0218 §7.2.5 / §11.1. 0xFF on either side means unlimited.
+     * Until the device has negotiated (device value still 0), limit is 1.
+     */
+    uint8_t getEffectiveConcurrencyLimit() const;
+
+    /**
+     * @brief Count outstanding RDE operations for this device.
+     *
+     * Includes the current opSession_ when non-terminal and any
+     * UPDATE sessions still polling via RDEOperationStatus.
+     */
+    size_t getOutstandingOperationCount() const;
+
+    /**
+     * @brief Whether a new RDE operation may be started for this device.
+     */
+    bool canStartNewOperation() const;
 
 #ifdef OEM_AMD
     /**
@@ -362,6 +387,14 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     // UPDATE sessions still polling after opSession_ was reused
     std::list<std::unique_ptr<OperationSession>> pollingSessions_;
     void retainPollingSession();
+
+    /**
+     * @brief Create and start an OperationSession if concurrency allows.
+     * @return false if the concurrency limit was hit (task failed) or setup
+     *         failed; true if OperationInit was sent.
+     */
+    bool startOperationSession(const OperationInfo& opInfo);
+
     Manager* manager_ = nullptr;
 #ifdef OEM_AMD
     std::unique_ptr<sdbusplus::bus::match_t> biosGetTaskUpdatedMatch_;
