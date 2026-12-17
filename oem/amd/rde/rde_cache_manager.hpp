@@ -109,6 +109,17 @@ class RDECacheManager
     void resetProcessingToPending(const std::string& deviceUUID);
 
     /**
+     * @brief Reset all 'Failed' entries back to 'Pending'
+     *
+     * Called when a replay starts: an operation the device could not
+     * accept stays cached and is retried as a new operation after the
+     * next host boot. Within one replay pass a failed entry is skipped,
+     * so this never loops.
+     * @param[in] deviceUUID Device UUID
+     */
+    void resetFailedToPending(const std::string& deviceUUID);
+
+    /**
      * @brief Get a copy of all cached operations (including those in processing)
      * @param[in] deviceUUID Device UUID to query
      * @return Vector of cache entries

@@ -635,6 +635,9 @@ void Device::replayCachedOperations()
             });
     }
 
+    // Failed entries from an earlier replay are retried as new operations
+    RDECacheManager::getInstance().resetFailedToPending(deviceUUID());
+
     // Start processing the first cache entry
     processNextCachedOperation();
 }
