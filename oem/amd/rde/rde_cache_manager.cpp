@@ -164,6 +164,31 @@ void RDECacheManager::resetProcessingToPending(const std::string& deviceUUID)
          "UUID", deviceUUID);
 }
 
+void RDECacheManager::resetFailedToPending(const std::string& deviceUUID)
+{
+    auto it = cache_.find(deviceUUID);
+    if (it == cache_.end())
+    {
+        return;
+    }
+
+    size_t count = 0;
+    for (auto& entry : it->second)
+    {
+        if (entry.status == CacheStatus::Failed)
+        {
+            entry.status = CacheStatus::Pending;
+            ++count;
+        }
+    }
+    if (count > 0)
+    {
+        info(
+            "RDE Cache: Reset {COUNT} failed entries to Pending for retry, UUID={UUID}",
+            "COUNT", count, "UUID", deviceUUID);
+    }
+}
+
 std::vector<CacheEntry>
     RDECacheManager::getCache(const std::string& deviceUUID) const
 {

@@ -522,18 +522,6 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
             "RC", rc, "CC", cc);
         logCompletionCodeError(cc);
 
-        // Device rejected create (e.g. concurrency). Do not queue for replay.
-        if (cc == PLDM_RDE_CC_ERROR_CANNOT_CREATE_OPERATION)
-        {
-            updateState(OpState::OperationFailed);
-            emitTaskUpdatedSignal(
-                dev->getBus(), oipInfo.opTaskPath,
-                R"({"error":"CANNOT_CREATE_OPERATION","message":"Device rejected RDE operation create"})",
-                static_cast<uint16_t>(OpState::OperationFailed),
-                dev->getManager());
-            return;
-        }
-
         // Cached for replay on the next host boot: queued, not failed
         OpState taskState = OpState::OperationFailed;
 #ifdef OEM_AMD
