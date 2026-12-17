@@ -2,142 +2,132 @@
 
 #include "device.hpp"
 #include "device_common.hpp"
+#include "multipart_send_plan.hpp"
+
+#include <libpldm/edac.h>
 
 namespace pldm::rde
 {
 
-MultipartSender::MultipartSender(std::weak_ptr<Device> device, uint8_t eid,
-                                 std::vector<uint8_t> dataPayload) :
-    device_(std::move(device)), eid_(eid), dataPayload_(dataPayload)
-{}
+namespace
+{
+// How often the device may ask for a chunk again (CURRENT_PART) or for the
+// whole payload again (FIRST_PART) before the transfer is given up.
+constexpr uint8_t maxResends = 3;
+} // namespace
 
-void MultipartSender::start(std::function<void(const MultipartSndMeta&)> onData,
-                            std::function<void()> onComplete,
+MultipartSender::MultipartSender(std::weak_ptr<Device> device, uint8_t eid,
+                                 std::vector<uint8_t> dataPayload,
+                                 rde_op_id operationID, uint32_t firstHandle) :
+    device_(std::move(device)), eid_(eid), operationID_(operationID),
+    handle_(firstHandle), firstHandle_(firstHandle),
+    dataPayload_(std::move(dataPayload))
+{
+    payloadChecksum_ =
+        pldm_edac_crc32(dataPayload_.data(), dataPayload_.size());
+}
+
+void MultipartSender::start(std::function<void()> onComplete,
                             std::function<void(std::string)> onFailure)
 {
-    onData_ = std::move(onData);
     onComplete_ = std::move(onComplete);
     onFailure_ = std::move(onFailure);
 
-    sendRequest(transferHandle_);
+    sendNextChunk();
 }
 
-void MultipartSender::setOperationID(rde_op_id op)
+void MultipartSender::fail(const std::string& reason)
 {
-    operationID_ = op;
-}
-
-void MultipartSender::setTransferFlag(uint8_t flag)
-{
-    transferFlag_ = flag;
-}
-
-void MultipartSender::sendRequest(uint32_t handle)
-{
-    auto dev = device_.lock();
-    if (!dev)
+    if (finished_)
     {
-        if (onFailure_)
-            onFailure_("Device expired");
         return;
     }
-    const auto& meta = dev->getMetadataField("mcMaxTransferChunkSizeBytes");
-    const auto* maxChunkSizePtr = std::get_if<uint32_t>(&meta);
-    if (!maxChunkSizePtr)
+    finished_ = true;
+    if (onFailure_)
     {
-        if (onFailure_)
-            onFailure_(
-                "Missing or invalid mcMaxTransferChunkSizeBytes metadata");
-        return;
+        onFailure_(reason);
     }
-
-    uint32_t maxChunkSize = *maxChunkSizePtr;
-    std::vector<uint8_t> first_chunk;
-    first_chunk = std::vector<uint8_t>(dataPayload_.begin(),
-                                       dataPayload_.begin() + maxChunkSize);
-
-    sendMultipartCommand(handle, operationID_, PLDM_RDE_START, first_chunk, 0);
 }
 
-void MultipartSender::sendReceiveRequest(uint32_t handle)
+void MultipartSender::sendNextChunk()
 {
     auto dev = device_.lock();
     if (!dev)
     {
-        if (onFailure_)
-            onFailure_("Device expired");
+        fail("Device expired");
         return;
     }
+
     const auto& meta = dev->getMetadataField("mcMaxTransferChunkSizeBytes");
     const auto* maxChunkSizePtr = std::get_if<uint32_t>(&meta);
     if (!maxChunkSizePtr)
     {
-        if (onFailure_)
-            onFailure_(
-                "Missing or invalid mcMaxTransferChunkSizeBytes metadata");
+        fail("Missing or invalid mcMaxTransferChunkSizeBytes metadata");
         return;
     }
 
-    uint32_t maxChunkSize = *maxChunkSizePtr;
-    std::vector<uint8_t> chunk;
-
-    if (dataPayload_.size() <= maxChunkSize)
+    const auto chunk = planMultipartSendChunk(
+        dataPayload_.size(), offset_, multipartSendCapacity(*maxChunkSizePtr));
+    if (!chunk)
     {
-        chunk = dataPayload_;
-        transferFlag_ = PLDM_RDE_END;
-        handle = 0;
-    }
-    else
-    {
-        chunk = std::vector<uint8_t>(dataPayload_.begin(),
-                                     dataPayload_.begin() + maxChunkSize);
-        transferFlag_ = PLDM_RDE_MIDDLE;
+        fail("No room for payload data in a chunk of " +
+             std::to_string(*maxChunkSizePtr) + " bytes");
+        return;
     }
 
-    uint32_t checksum = 0; // Optional: implement checksum logic if required
+    chunkLength_ = chunk->length;
+    lastChunkInFlight_ = chunk->isLast;
 
-    sendMultipartCommand(handle, operationID_, transferFlag_, chunk, checksum);
+    // The chunks are chained: each one names the handle of the next, and the
+    // last one names none.
+    const uint32_t nextHandle = chunk->isLast ? 0 : handle_ + 1;
+    const uint32_t checksum = chunk->isLast ? payloadChecksum_ : 0;
+
+    // A failure is reported to onFailure_ from inside.
+    sendMultipartCommand(handle_, nextHandle, chunk->transferFlag,
+                         dataPayload_.data() + chunk->offset, chunk->length,
+                         checksum);
 }
 
 bool MultipartSender::sendMultipartCommand(
-    uint32_t handle, rde_op_id operationID, uint8_t transferFlag,
-    const std::vector<uint8_t>& payload, uint32_t checksum)
+    uint32_t handle, uint32_t nextHandle, uint8_t transferFlag,
+    const uint8_t* data, size_t dataLength, uint32_t checksum)
 {
     auto dev = device_.lock();
     if (!dev)
     {
-        if (onFailure_)
-            onFailure_("Device expired");
+        fail("Device expired");
         return false;
     }
     auto instanceIdResult = dev->getInstanceIdDb().next(eid_);
     if (!instanceIdResult)
     {
-        if (onFailure_)
-            onFailure_("Instance ID allocation failed");
+        fail("Instance ID allocation failed");
         return false;
     }
     uint8_t instanceId = instanceIdResult.value();
 
-    uint32_t dataLength = payload.size();
+    // The last chunk carries the checksum after its data and counts it in
+    // its data length.
+    const bool hasChecksum = (transferFlag == PLDM_RDE_END ||
+                              transferFlag == PLDM_RDE_START_AND_END);
+    const uint32_t lengthOnWire =
+        static_cast<uint32_t>(dataLength) +
+        (hasChecksum ? multipartSendChecksumBytes : 0);
+
     Request request(sizeof(pldm_msg_hdr) +
-                    PLDM_RDE_MULTIPART_SEND_REQ_FIXED_BYTES + dataLength);
+                    PLDM_RDE_MULTIPART_SEND_REQ_FIXED_BYTES + lengthOnWire);
     auto requestMsg = reinterpret_cast<pldm_msg*>(request.data());
 
-    // Use 'handle' twice per spec:
-    // - As DataTransferHandle for current chunk
-    // - Also as NextDataTransferHandle when sending
-    // (actual next handle is returned by device)
-    // Behavior varies based on operation flag (e.g. FIRST_PART vs NEXT_PART)
-
     int rc = encode_rde_multipart_send_req(
-        instanceId, handle, operationID, transferFlag, handle, dataLength,
-        const_cast<uint8_t*>(payload.data()), checksum, requestMsg);
+        instanceId, handle, operationID_, transferFlag, nextHandle,
+        lengthOnWire, const_cast<uint8_t*>(data), checksum, requestMsg);
     if (rc != PLDM_SUCCESS)
     {
         dev->getInstanceIdDb().free(eid_, instanceId);
-        if (onFailure_)
-            onFailure_("Request encoding failed");
+        fail("Request encoding failed: rc=" + std::to_string(rc) + ", handle=" +
+             std::to_string(handle) + ", flag=" + std::to_string(transferFlag) +
+             ", length=" + std::to_string(lengthOnWire));
         return false;
     }
 
@@ -150,8 +140,7 @@ bool MultipartSender::sendMultipartCommand(
     if (rc)
     {
         dev->getInstanceIdDb().free(eid_, instanceId);
-        if (onFailure_)
-            onFailure_("Request registration failed");
+        fail("Request registration failed");
         return false;
     }
 
@@ -160,46 +149,87 @@ bool MultipartSender::sendMultipartCommand(
 
 void MultipartSender::handleSendResp(const pldm_msg* respMsg, size_t rxLen)
 {
+    if (finished_)
+    {
+        return;
+    }
+
+    if (respMsg == nullptr || rxLen == 0)
+    {
+        fail("No response to RDEMultipartSend");
+        return;
+    }
+
     uint8_t cc = 0, transferOperation = 0;
 
     int rc =
         decode_rde_multipart_send_resp(respMsg, rxLen, &cc, &transferOperation);
     if (rc != PLDM_SUCCESS)
     {
-        if (onFailure_)
-            onFailure_("Response decode failed");
+        fail("Response decode failed");
         return;
     }
 
     if (cc != PLDM_SUCCESS)
     {
-        if (onFailure_)
-            onFailure_(
-                "PLDM command failed: CompletionCode=" + std::to_string(cc));
+        fail("PLDM command failed: CompletionCode=" + std::to_string(cc));
         return;
     }
 
-    const bool isOpComplete = (transferOperation == PLDM_XFER_COMPLETE);
-    MultipartSndMeta meta{
-        .schemaClass = 0, // can be extended later
-        .hasChecksum = true,
-        .isOpComplete = isOpComplete,
-        .nextHandle = (transferHandle_ += 1),
-    };
-    if (onData_)
+    switch (transferOperation)
     {
-        onData_(meta);
-    }
+        case PLDM_XFER_COMPLETE:
+            if (!lastChunkInFlight_)
+            {
+                fail("Device ended the transfer after " +
+                     std::to_string(offset_ + chunkLength_) + " of " +
+                     std::to_string(dataPayload_.size()) + " payload bytes");
+                return;
+            }
+            finished_ = true;
+            if (onComplete_)
+            {
+                onComplete_();
+            }
+            return;
 
-    if (meta.isOpComplete)
-    {
-        if (onComplete_)
-            onComplete_();
-    }
-    else
-    {
-        transferHandle_ += 1;
-        sendReceiveRequest(transferHandle_);
+        case PLDM_XFER_NEXT_PART:
+            if (lastChunkInFlight_)
+            {
+                fail("Device asked for more data after the last chunk");
+                return;
+            }
+            offset_ += chunkLength_;
+            handle_ += 1;
+            sendNextChunk();
+            return;
+
+        case PLDM_XFER_CURRENT_PART:
+            if (++resends_ > maxResends)
+            {
+                fail("Device asked for the chunk again more than " +
+                     std::to_string(maxResends) + " times");
+                return;
+            }
+            sendNextChunk();
+            return;
+
+        case PLDM_XFER_FIRST_PART:
+            if (++resends_ > maxResends)
+            {
+                fail("Device asked for the payload again more than " +
+                     std::to_string(maxResends) + " times");
+                return;
+            }
+            offset_ = 0;
+            handle_ = firstHandle_;
+            sendNextChunk();
+            return;
+
+        default:
+            fail("Device aborted the transfer: TransferOperation=" +
+                 std::to_string(transferOperation));
+            return;
     }
 }
 

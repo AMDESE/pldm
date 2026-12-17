@@ -208,8 +208,16 @@ class OperationSession
     nlohmann::json jsonPayload;
     bool complete = false;
     bool multiPartTransferFlag = false;
+    // SendDataTransferHandle of the RDEOperationInit request of a multipart
+    // UPDATE; it is not 0, which means "no multipart payload follows".
+    uint32_t sendDataTransferHandle_ = 0;
     std::unique_ptr<pldm::rde::MultipartReceiver> receiver_;
     std::unique_ptr<pldm::rde::MultipartSender> sender_;
+
+    // Multipart UPDATE: the payload did not fit in RDEOperationInit, the
+    // device asks for it (NEEDS_INPUT) and takes it in RDEMultipartSend chunks.
+    void startMultipartSend();
+    void failMultipartUpdate(const std::string& reason);
 
     // RDEOperationStatus polling for an UPDATE the device reports as not
     // completed (e.g. RUNNING).
