@@ -433,6 +433,9 @@ exec::task<int> TerminusManager::initMctpTerminus(const MctpInfo& mctpInfo)
     }
     termini[tid]->setSupportedCommands(pldmCmds);
 
+    /* Keep the MCTP interface name for naming the terminus after PDR parse */
+    termini[tid]->setMctpInterfaceName(std::get<5>(mctpInfo));
+
     /* Use the MCTP target name as the default terminus name */
     MctpInfoName mctpInfoName = std::get<4>(mctpInfo);
     if (mctpInfoName.has_value())

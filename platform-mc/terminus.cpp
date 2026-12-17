@@ -88,6 +88,55 @@ std::optional<std::string_view> Terminus::findTerminusName()
     return std::nullopt;
 }
 
+std::optional<std::string> Terminus::findEntityNameWithInterface()
+{
+    constexpr std::string_view slotPrefix = "mctpusb_slot";
+
+    auto it = std::find_if(
+        entityAuxiliaryNamesTbl.begin(), entityAuxiliaryNamesTbl.end(),
+        [](const std::shared_ptr<EntityAuxiliaryNames>& entityAuxiliaryNames) {
+            if (!entityAuxiliaryNames)
+            {
+                return false;
+            }
+            const auto& [key, entityNames] = *entityAuxiliaryNames;
+            return (
+                key.containerId != PLDM_PLATFORM_ENTITY_SYSTEM_CONTAINER_ID &&
+                key.instanceIdx == 0 && !entityNames.empty() &&
+                !entityNames[0].second.empty());
+        });
+
+    if (it == entityAuxiliaryNamesTbl.end())
+    {
+        return std::nullopt;
+    }
+
+    std::string_view slot{mctpInterface};
+    if (!slot.starts_with(slotPrefix))
+    {
+        lg2::warning(
+            "Terminus {TID}: MCTP interface '{IF}' is not {PREFIX}<N>, not using it in the terminus name.",
+            "TID", tid, "IF", mctpInterface, "PREFIX", slotPrefix);
+        return std::nullopt;
+    }
+    slot.remove_prefix(slotPrefix.size());
+    if (slot.empty() || !std::ranges::all_of(slot, [](char c) {
+            return c >= '0' && c <= '9';
+        }))
+    {
+        lg2::warning(
+            "Terminus {TID}: MCTP interface '{IF}' has no slot number after {PREFIX}, not using it in the terminus name.",
+            "TID", tid, "IF", mctpInterface, "PREFIX", slotPrefix);
+        return std::nullopt;
+    }
+
+    const auto& [key, entityNames] = **it;
+    std::string name = entityNames[0].second;
+    name.append(slot);
+    pldm::utils::trimNameForDbus(name);
+    return name;
+}
+
 uint16_t Terminus::findTerminusEntityType()
 {
     auto it = std::find_if(
@@ -282,6 +331,13 @@ void Terminus::parseTerminusPDRs()
         lg2::info("Terminus {TID} has Auxiliary Name {NAME}.", "TID", tid,
                   "NAME", tName.value());
         terminusName = static_cast<std::string>(tName.value());
+    }
+    else if (auto eName = findEntityNameWithInterface())
+    {
+        lg2::info(
+            "Terminus {TID} named {NAME} from entity name and interface {IF}.",
+            "TID", tid, "NAME", eName.value(), "IF", mctpInterface);
+        terminusName = eName.value();
     }
 
     if (terminusName.empty())

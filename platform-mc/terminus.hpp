@@ -183,6 +183,15 @@ class Terminus
         terminusName = tName;
     }
 
+    /** @brief The setter to set the MCTP interface name of the terminus
+     *         (for example mctpusb_slot1). Used to name the terminus when the
+     *         Entity Auxiliary Names PDR has no system container name.
+     */
+    void setMctpInterfaceName(const std::string& ifName)
+    {
+        mctpInterface = ifName;
+    }
+
     /** @brief The getter to get terminus's mctp medium */
     std::optional<std::string_view> getTerminusName()
     {
@@ -300,6 +309,20 @@ class Terminus
      *  @return terminus name in string option
      */
     std::optional<std::string_view> findTerminusName();
+
+    /** @brief Build a terminus name from the first non-system entity name and
+     *         the slot number in the MCTP interface name.
+     *
+     *  Only used when findTerminusName() finds no name. Takes the first entry
+     *  of entityAuxiliaryNamesTbl with a non-empty name, a container ID other
+     *  than the system container, and entity instance 0. If the MCTP
+     *  interface is mctpusb_slot<N> (N digits only), the result is the entity
+     *  name followed by N, for example Gpu and mctpusb_slot1 give Gpu1.
+     *
+     *  @return the terminus name, or std::nullopt when no entity matches or
+     *          the interface is not of the form mctpusb_slot<N>
+     */
+    std::optional<std::string> findEntityNameWithInterface();
 
     /** @brief Construct the NumericSensor sensor class for the PLDM sensor.
      *         The NumericSensor class will handle create D-Bus object path,
@@ -486,6 +509,9 @@ class Terminus
 
     /** @brief Terminus name */
     EntityName terminusName{};
+
+    /** @brief MCTP interface name of the terminus, for example mctpusb_slot1 */
+    std::string mctpInterface{};
     /* @brief The pointer of inventory D-Bus interface for the terminus */
     std::unique_ptr<pldm::dbus_api::PldmEntityBase> inventoryItemInft = nullptr;
 
