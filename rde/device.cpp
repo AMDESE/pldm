@@ -178,10 +178,12 @@ bool Device::startOperationSession(const OperationInfo& opInfo,
             getEffectiveConcurrencyLimit(), "MC",
             metaData_.mcConcurrencySupport, "DEV",
             metaData_.deviceConcurrencySupport, "OID", opInfo.operationID);
-        emitTaskUpdatedSignal(
-            bus_, opInfo.opTaskPath,
-            R"({"error":"CANNOT_CREATE_OPERATION","message":"RDE concurrency limit reached"})",
-            static_cast<uint16_t>(OpState::OperationFailed), manager_);
+        // Not emitted here: this runs inside bmcweb's StartRedfishOperation
+        // call, before bmcweb has the task path and has subscribed, so it
+        // would miss the signal and leave the Redfish task Running forever.
+        // A plain Defer is still too early, so wait a moment.
+        scheduleTaskSignal(opInfo, OpState::OperationFailed,
+                           std::chrono::milliseconds(500));
         return false;
     }
 
@@ -353,29 +355,44 @@ void Device::notifyOriginalTasks(std::vector<std::string>& taskPaths,
     taskPaths.clear();
 }
 
-void Device::scheduleTaskSignal(const OperationInfo& opInfo, OpState state)
+void Device::scheduleTaskSignal(const OperationInfo& opInfo, OpState state,
+                                std::chrono::milliseconds delay)
 {
     std::weak_ptr<Device> weakSelf = weak_from_this();
     const uint32_t operationID = opInfo.operationID;
     const std::string taskPath = opInfo.opTaskPath;
     const auto code = static_cast<uint16_t>(state);
 
-    deferredTaskSignals_[operationID] =
-        std::make_unique<sdeventplus::source::Defer>(
-            event_, [weakSelf, operationID, taskPath,
-                     code](sdeventplus::source::EventBase&) {
-                auto self = weakSelf.lock();
-                if (!self)
-                {
-                    return;
-                }
-                const std::string path = taskPath;
-                const uint16_t returnCode = code;
-                // Keep this source alive until the callback returns.
-                auto node = self->deferredTaskSignals_.extract(operationID);
-                emitTaskUpdatedSignal(self->bus_, path, "{}", returnCode,
-                                      self->getManager());
-            });
+    auto emit = [weakSelf, operationID, taskPath, code]() {
+        auto self = weakSelf.lock();
+        if (!self)
+        {
+            return;
+        }
+        const std::string path = taskPath;
+        const uint16_t returnCode = code;
+        // Keep this source alive until the callback returns.
+        auto node = self->deferredTaskSignals_.extract(operationID);
+        emitTaskUpdatedSignal(self->bus_, path, "{}", returnCode,
+                              self->getManager());
+    };
+
+    if (delay.count() == 0)
+    {
+        deferredTaskSignals_[operationID] =
+            std::make_unique<sdeventplus::source::Defer>(
+                event_, [emit](sdeventplus::source::EventBase&) { emit(); });
+        return;
+    }
+
+    // A Defer fires on the next loop iteration, before bmcweb has received
+    // the StartRedfishOperation reply and registered its TaskUpdated match.
+    // Wait briefly so the signal is not lost.
+    using Mono = sdeventplus::Clock<sdeventplus::ClockId::Monotonic>;
+    deferredTaskSignals_[operationID] = std::make_unique<
+        sdeventplus::source::Time<sdeventplus::ClockId::Monotonic>>(
+        event_, Mono(event_).now() + delay, std::chrono::milliseconds(20),
+        [emit](auto&, auto) { emit(); });
 }
 
 bool Device::isReplayOperation(const OperationInfo& opInfo) const
