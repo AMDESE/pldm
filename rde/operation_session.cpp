@@ -364,7 +364,10 @@ void OperationSession::doOperationInit()
         if (payloadBuffer.size() > maxChunkSize)
         {
             multiPartTransferFlag = true;
-            sendDataTransferHandle = instanceId;
+            // 0 tells the device that no payload follows, so the handle of a
+            // multipart payload is never 0 (the instance ID can be 0).
+            sendDataTransferHandle = static_cast<uint32_t>(instanceId) + 1;
+            sendDataTransferHandle_ = sendDataTransferHandle;
             requestPayloadLength = 0;
         }
         else
@@ -616,62 +619,30 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
     }
     else if (oipInfo.operationType == OperationType::UPDATE)
     {
-        // TODO: Add handler for RDEMultipartSend
         if (multiPartTransferFlag)
         {
-            try
-            {
-                info(
-                    "RDE: Received transferHandle={HANDLE} for resourceId={RID}",
-                    "HANDLE", resultTransferHandle, "RID", currentResourceId_);
+            // The payload did not fit in RDEOperationInit. The device takes
+            // it in RDEMultipartSend chunks after it moved the operation to
+            // NEEDS_INPUT (DSP0218 9.2.3.1). Any other status means no payload
+            // was asked for, so none is sent and the operation is not applied.
+            info(
+                "RDE: Received transferHandle={HANDLE} for resourceId={RID}, operationStatus={STATUS}",
+                "HANDLE", resultTransferHandle, "RID", currentResourceId_,
+                "STATUS", rdeOpStatusToString(operationStatus));
 
-                sender_ = std::make_unique<pldm::rde::MultipartSender>(
-                    std::weak_ptr<Device>(device_), eid_, payloadBuffer);
-
-                sender_->start(
-                    [this](const pldm::rde::MultipartSndMeta& meta) {
-                        auto dev = device_.lock();
-                        if (!dev)
-                        {
-                            return; // use co_return if coroutine
-                        }
-                        if ((meta.isOpComplete))
-                        {
-                            info("Multipartsend completed");
-                            multiPartTransferFlag = false;
-                            updateState(OpState::OperationCompleted);
-                            emitTaskUpdatedSignal(
-                                dev->getBus(), oipInfo.opTaskPath, "",
-                                static_cast<uint16_t>(
-                                    OpState::OperationCompleted),
-                                dev->getManager());
-                            doOperationComplete();
-                        }
-                        else
-                        {
-                            sender_->setTransferFlag(PLDM_RDE_START);
-                            sender_->setOperationID(oipInfo.operationID);
-                            sender_->sendReceiveRequest(meta.nextHandle);
-                        }
-                    },
-                    [this]() {
-                        info(
-                            "RDE: Multipart transfer complete for resourceId={RID}",
-                            "RID", currentResourceId_);
-                    },
-                    [this](const std::string& reason) {
-                        error(
-                            "RDE: Multipart transfer failed for resourceId={RID}, Error={ERR}",
-                            "RID", currentResourceId_, "ERR", reason);
-                    });
-            }
-            catch (const std::exception& ex)
+            if (operationStatus != PLDM_RDE_OPERATION_NEEDS_INPUT)
             {
-                error(
-                    "RDE: Exception during multipart transfer setup for resourceId={RID}, Error={ERR}",
-                    "RID", currentResourceId_, "ERR", ex.what());
+                failMultipartUpdate(
+                    "device answered RDEOperationInit with status " +
+                    rdeOpStatusToString(operationStatus) +
+                    " instead of NEEDS_INPUT, the payload was not sent");
+                return;
             }
+
+            startMultipartSend();
+            return;
         }
+
         if (oipInfo.payload.empty())
         {
             info(
@@ -679,8 +650,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
                 "EID", eid_, "OID", oipInfo.operationID, "CC", cc, "STATUS",
                 rdeOpStatusToString(operationStatus));
         }
-        if (!multiPartTransferFlag &&
-            operationStatus != PLDM_RDE_OPERATION_COMPLETED)
+        if (operationStatus != PLDM_RDE_OPERATION_COMPLETED)
         {
             info(
                 "RDE: UPDATE operationID={OID} status={STATUS} is not completed; polling status",
@@ -706,6 +676,78 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
     }
 
     return;
+}
+
+void OperationSession::startMultipartSend()
+{
+    try
+    {
+        sender_ = std::make_unique<pldm::rde::MultipartSender>(
+            std::weak_ptr<Device>(device_), eid_, payloadBuffer,
+            oipInfo.operationID, sendDataTransferHandle_);
+
+        sender_->start(
+            [this]() {
+                // The device took the whole payload. It now triggers the
+                // operation: poll its status; the poll sends
+                // RDEOperationComplete when the operation has finished.
+                auto dev = device_.lock();
+                if (!dev)
+                {
+                    return;
+                }
+                info(
+                    "RDE: Multipart send of {N} bytes complete, operationID={OID}",
+                    "N", payloadBuffer.size(), "OID", oipInfo.operationID);
+                multiPartTransferFlag = false;
+                updateState(OpState::OperationExecuting);
+                statusPollAttempts_ = 0;
+                lastDeviceStatus_ = PLDM_RDE_OPERATION_TRIGGERED;
+                scheduleStatusPoll();
+                emitTaskUpdatedSignal(
+                    dev->getBus(), oipInfo.opTaskPath, "",
+                    static_cast<uint16_t>(OpState::OperationExecuting),
+                    dev->getManager());
+            },
+            [this](const std::string& reason) {
+                failMultipartUpdate("multipart send failed: " + reason);
+            });
+    }
+    catch (const std::exception& ex)
+    {
+        failMultipartUpdate(
+            std::string("multipart send setup failed: ") + ex.what());
+    }
+}
+
+void OperationSession::failMultipartUpdate(const std::string& reason)
+{
+    error(
+        "RDE: UPDATE operationID={OID} for resourceId={RID} not applied: {ERR}",
+        "OID", oipInfo.operationID, "RID", currentResourceId_, "ERR", reason);
+    multiPartTransferFlag = false;
+
+    auto dev = device_.lock();
+    if (!dev)
+    {
+        return;
+    }
+
+    // A PATCH that is not applied must not be reported as applied: a cached
+    // one stays cached (a replayed one is marked failed by its watcher), a new
+    // one is cached for the next replay. No RDEOperationComplete goes out: the
+    // payload did not reach the device.
+    OpState taskState = OpState::OperationFailed;
+#ifdef OEM_AMD
+    if (!dev->isReplayOperation(oipInfo) && dev->canCacheOperation(oipInfo) &&
+        dev->cacheOperation(oipInfo, "failed (multipart send)"))
+    {
+        taskState = OpState::OperationQueued;
+    }
+#endif
+    updateState(OpState::OperationFailed);
+    emitTaskUpdatedSignal(dev->getBus(), oipInfo.opTaskPath, "{}",
+                          static_cast<uint16_t>(taskState), dev->getManager());
 }
 
 void OperationSession::doOperationComplete()

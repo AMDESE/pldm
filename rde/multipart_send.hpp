@@ -13,7 +13,6 @@ extern "C"
 
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -23,25 +22,15 @@ namespace pldm::rde
 class Device;
 
 /**
- * @struct MultipartSndMeta
- * @brief Metadata describing a multipart chunk.
- *
- * Contains status and transfer information associated with a received chunk.
- */
-struct MultipartSndMeta
-{
-    uint8_t schemaClass = 0;      // Schema class used for decoding.
-    uint8_t hasChecksum = true;   // Indicates presence of checksum in chunk.
-    uint8_t isOpComplete = false; // True if the send operation is complete.
-    uint32_t nextHandle = 0;      // Handle for the next chunk (if any).
-};
-
-/**
  * @class MultipartSender
- * @brief Orchestrates PLDM RDE multipart send operations using DSP0218.
+ * @brief Sends a request payload to an RDE device in RDEMultipartSend chunks
+ * (DSP0218).
  *
- * Supports both metadata-only requests and chunked payload transmission,
- * emitting decoded response data via callback interfaces.
+ * The sender walks the payload from the first byte to the last: it sends one
+ * chunk, waits for the device's response and sends the next one. The first
+ * chunk carries the SendDataTransferHandle of the RDEOperationInit request,
+ * the last one the CRC-32 of the whole payload. The sender reports when the
+ * device has taken the whole payload, or why it stopped.
  */
 class MultipartSender
 {
@@ -51,33 +40,40 @@ class MultipartSender
      * @param device Reference to target device.
      * @param eid Device endpoint ID.
      * @param dataPayload The request payload data.
+     * @param operationID The operation the payload belongs to.
+     * @param firstHandle SendDataTransferHandle of the RDEOperationInit
+     * request, used as the DataTransferHandle of the first chunk.
      */
     MultipartSender(std::weak_ptr<Device> device, uint8_t eid,
-                    std::vector<uint8_t> dataPayload);
+                    std::vector<uint8_t> dataPayload, rde_op_id operationID,
+                    uint32_t firstHandle);
 
     /**
-     * @brief Start a multipart read or receive flow.
-     * @param onData Callback for each received chunk.
-     * @param onComplete Optional callback for successful completion.
-     * @param onFailure Optional callback for error handling.
+     * @brief Send the payload, starting with the first chunk.
+     * @param onComplete Called once the device has taken the last chunk.
+     * @param onFailure Called once with the reason when the payload cannot be
+     * sent or the device refuses it. Nothing is sent after that.
      */
-    void start(std::function<void(const MultipartSndMeta&)> onData,
-               std::function<void()> onComplete = nullptr,
-               std::function<void(std::string)> onFailure = nullptr);
+    void start(std::function<void()> onComplete,
+               std::function<void(std::string)> onFailure);
+
+  private:
+    /** @brief Send the chunk that starts at offset_. */
+    void sendNextChunk();
 
     /**
-     * @brief Send a command-only multipart request.
-     * Typically used to request next chunk from the device.
-     * @param handle Chunk handle to query.
+     * @brief Encode and register one RDEMultipartSend request.
+     * @param handle DataTransferHandle of this chunk.
+     * @param nextHandle NextDataTransferHandle (0 on the last chunk).
+     * @param transferFlag Chunk flag (START, MIDDLE, END, START_AND_END).
+     * @param data First payload byte of the chunk.
+     * @param dataLength Payload bytes of the chunk, without the checksum.
+     * @param checksum CRC-32 of the payload, sent with the last chunk only.
+     * @return True when the request is registered.
      */
-    void sendRequest(uint32_t handle);
-
-    /**
-     * @brief Send a data-bearing multipart request.
-     * Slices and transmits a payload chunk using metadata constraints.
-     * @param handle Handle used for this chunk's transmission.
-     */
-    void sendReceiveRequest(uint32_t handle);
+    bool sendMultipartCommand(uint32_t handle, uint32_t nextHandle,
+                              uint8_t transferFlag, const uint8_t* data,
+                              size_t dataLength, uint32_t checksum);
 
     /**
      * @brief Handle a PLDM RDE multipart response message.
@@ -86,48 +82,23 @@ class MultipartSender
      */
     void handleSendResp(const pldm_msg* respMsg, size_t rxLen);
 
-    /**
-     * @brief Set transfer flag.
-     * Controls PLDM semantics used for next multipart request.
-     * @param flag Transfer flag such as START, MIDDLE, END or START_AND_END.
-     */
-    void setTransferFlag(uint8_t flag);
+    /** @brief Stop the transfer and report the reason once. */
+    void fail(const std::string& reason);
 
-    /**
-     * @brief Set operation ID.
-     * Set the Operation ID for the current operation.
-     * @param op The current operation ID.
-     */
-    void setOperationID(rde_op_id op);
+    std::weak_ptr<Device> device_; // Target device abstraction.
+    uint8_t eid_;                  // Device endpoint ID.
+    rde_op_id operationID_;        // Operation the payload belongs to.
+    uint32_t handle_;              // DataTransferHandle of the chunk in flight.
+    uint32_t firstHandle_;         // DataTransferHandle of the first chunk.
+    size_t offset_ = 0;            // Payload bytes sent and taken so far.
+    size_t chunkLength_ = 0;       // Payload bytes of the chunk in flight.
+    bool lastChunkInFlight_ = false; // The chunk in flight ends the payload.
+    bool finished_ = false;          // Completed or failed: nothing more to do.
+    uint8_t resends_ = 0;          // Chunks or payload the device asked again.
+    uint32_t payloadChecksum_ = 0; // CRC-32 of dataPayload_.
 
-  private:
-    /**
-     * @brief Internal helper to dispatch a multipart command.
-     *
-     * Used by both `sendRequest()` and `sendReceiveRequest()` to encode and
-     * register request.
-     *
-     * @param handle Transfer handle.
-     * @param operation RDE operation code.
-     * @param transferFlag Chunk flag (RDE_START, MIDDLE, END).
-     * @param payload Optional payload chunk (may be empty).
-     * @param checksum Optional checksum value.
-     * @return True on success, false on error or registration failure.
-     */
-    bool sendMultipartCommand(uint32_t handle, rde_op_id operation,
-                              uint8_t transferFlag,
-                              const std::vector<uint8_t>& payload,
-                              uint32_t checksum);
+    std::vector<uint8_t> dataPayload_;           // Outbound payload data.
 
-    std::weak_ptr<Device> device_;     // Target device abstraction.
-    uint8_t eid_;                      // Device endpoint ID.
-    uint32_t transferHandle_ = 1;      // Current multipart transfer handle.
-    rde_op_id operationID_;            // Current transfer operation phase.
-
-    std::vector<uint8_t> dataPayload_; // Outbound payload data.
-    uint8_t transferFlag_ = PLDM_RDE_START; // Transfer flag for current chunk.
-
-    std::function<void(const MultipartSndMeta&)> onData_; // Chunk callback.
     std::function<void()> onComplete_;           // Completion callback.
     std::function<void(std::string)> onFailure_; // Error callback.
 };
