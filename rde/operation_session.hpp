@@ -182,6 +182,20 @@ class OperationSession
         return statusPollActive_;
     }
 
+    /** @brief Whether this session counts toward the MC/device
+     *  concurrency limit. False for BMC-internal cache replay
+     *  operations, which are never rejected and never block
+     *  Redfish operations. */
+    bool countsTowardConcurrency() const
+    {
+        return countsTowardConcurrency_;
+    }
+
+    void setCountsTowardConcurrency(bool counts)
+    {
+        countsTowardConcurrency_ = counts;
+    }
+
   private:
     std::weak_ptr<Device> device_;
     pldm::eid eid_;
@@ -204,6 +218,7 @@ class OperationSession
     void finishPolledOperation(OpState finalState, bool sendComplete);
     std::unique_ptr<sdbusplus::Timer> statusPollTimer_;
     bool statusPollActive_ = false;
+    bool countsTowardConcurrency_ = true;
     uint32_t statusPollAttempts_ = 0;
     // Last RDE OperationStatus reported by the device while polling
     std::optional<uint8_t> lastDeviceStatus_;
