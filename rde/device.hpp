@@ -26,6 +26,7 @@
 #include <sdeventplus/event.hpp>
 #include <sdeventplus/source/event.hpp>
 
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -388,12 +389,22 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     std::list<std::unique_ptr<OperationSession>> pollingSessions_;
     void retainPollingSession();
 
+    // Sessions replaced by a newer operation. The response to a session's
+    // last request (e.g. OperationComplete) can arrive after the
+    // replacement, so a replaced session is kept alive here instead of
+    // being destroyed under its pending callbacks.
+    std::deque<std::unique_ptr<OperationSession>> retiredSessions_;
+    static constexpr size_t maxRetiredSessions = 16;
+
     /**
      * @brief Create and start an OperationSession if concurrency allows.
+     * @param enforceLimit false for BMC-internal cache replay operations:
+     *        they skip the limit check and are not counted.
      * @return false if the concurrency limit was hit (task failed) or setup
      *         failed; true if OperationInit was sent.
      */
-    bool startOperationSession(const OperationInfo& opInfo);
+    bool startOperationSession(const OperationInfo& opInfo,
+                               bool enforceLimit = true);
 
     Manager* manager_ = nullptr;
 #ifdef OEM_AMD

@@ -138,14 +138,16 @@ size_t Device::getOutstandingOperationCount() const
 {
     size_t count = 0;
 
-    if (opSession_ && !isTerminalOpState(opSession_->getState()))
+    if (opSession_ && opSession_->countsTowardConcurrency() &&
+        !isTerminalOpState(opSession_->getState()))
     {
         ++count;
     }
 
     for (const auto& session : pollingSessions_)
     {
-        if (session && session->isStatusPollActive())
+        if (session && session->countsTowardConcurrency() &&
+            session->isStatusPollActive())
         {
             ++count;
         }
@@ -164,9 +166,10 @@ bool Device::canStartNewOperation() const
     return getOutstandingOperationCount() < limit;
 }
 
-bool Device::startOperationSession(const OperationInfo& opInfo)
+bool Device::startOperationSession(const OperationInfo& opInfo,
+                                   bool enforceLimit)
 {
-    if (!canStartNewOperation())
+    if (enforceLimit && !canStartNewOperation())
     {
         error(
             "RDE: Concurrency limit reached for EID={EID} active={ACTIVE} limit={LIMIT} (mc={MC} device={DEV}) OID={OID}",
@@ -207,6 +210,7 @@ bool Device::startOperationSession(const OperationInfo& opInfo)
             error("OperationSession creation failed");
             return false;
         }
+        opSession_->setCountsTowardConcurrency(enforceLimit);
 
         info(
             "RDE: Starting operation OID={OID} EID={EID} active={ACTIVE}/{LIMIT}",
@@ -235,7 +239,14 @@ void Device::performRDEOperation(const OperationInfo& oipInfo)
     }
 #endif
 
-    startOperationSession(oipInfo);
+#ifdef OEM_AMD
+    // Operations replayed from the cache are BMC-internal: not gated and
+    // not counted. The limit applies to operations issued via Redfish.
+    const bool enforceLimit = !isReplayOperation(oipInfo);
+#else
+    const bool enforceLimit = true;
+#endif
+    startOperationSession(oipInfo, enforceLimit);
 }
 
 #ifdef OEM_AMD
@@ -1006,7 +1017,7 @@ void Device::sendBiosGetCommand()
             self->handleBiosGetTaskSignal(msg, operationID, payloadBuffer);
         });
 
-        if (!startOperationSession(opInfo))
+        if (!startOperationSession(opInfo, false))
         {
             error(
                 "RDE Cache Replay: Failed to start OperationSession for BIOS GET command, UUID={UUID}",
@@ -1094,7 +1105,7 @@ void Device::sendBiosZeroLengthCommand()
             "UUID", deviceUUID(), "EID", static_cast<int>(eid()), "OID",
             operationID, "POLLED", polledOps.empty() ? "none" : polledOps);
 
-        if (!startOperationSession(opInfo))
+        if (!startOperationSession(opInfo, false))
         {
             error(
                 "RDE Cache Replay: Failed to start OperationSession for BIOS zero length command, UUID={UUID}",
@@ -1118,13 +1129,37 @@ void Device::setCacheManager(CacheManagerObject* manager)
 
 void Device::retainPollingSession()
 {
-    pollingSessions_.remove_if(
-        [](const std::unique_ptr<OperationSession>& session) {
-            return !session || !session->isStatusPollActive();
-        });
-    if (opSession_ && opSession_->isStatusPollActive())
+    // Sessions that finished polling are retired, not destroyed: a response
+    // to their last request may still be pending.
+    for (auto it = pollingSessions_.begin(); it != pollingSessions_.end();)
     {
-        pollingSessions_.push_back(std::move(opSession_));
+        if (*it && (*it)->isStatusPollActive())
+        {
+            ++it;
+            continue;
+        }
+        if (*it)
+        {
+            retiredSessions_.push_back(std::move(*it));
+        }
+        it = pollingSessions_.erase(it);
+    }
+
+    if (opSession_)
+    {
+        if (opSession_->isStatusPollActive())
+        {
+            pollingSessions_.push_back(std::move(opSession_));
+        }
+        else
+        {
+            retiredSessions_.push_back(std::move(opSession_));
+        }
+    }
+
+    while (retiredSessions_.size() > maxRetiredSessions)
+    {
+        retiredSessions_.pop_front();
     }
 }
 
