@@ -25,7 +25,9 @@
 #include <sdbusplus/server/object.hpp>
 #include <sdeventplus/event.hpp>
 #include <sdeventplus/source/event.hpp>
+#include <sdeventplus/source/time.hpp>
 
+#include <chrono>
 #include <deque>
 #include <list>
 #include <map>
@@ -221,7 +223,9 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     bool getAPCBTokenCache(const OperationInfo& opInfo);
 
     /** @brief Emit TaskUpdated from a deferred event source */
-    void scheduleTaskSignal(const OperationInfo& opInfo, OpState state);
+    void scheduleTaskSignal(
+        const OperationInfo& opInfo, OpState state,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
 #endif
 
@@ -433,7 +437,7 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     // Defer APCB TaskUpdated until after StartRedfishOperation returns to bmcweb
     std::unique_ptr<sdeventplus::source::Defer> deferredApcbTaskSignal_;
     // Deferred TaskUpdated signals, keyed by operation ID
-    std::map<uint32_t, std::unique_ptr<sdeventplus::source::Defer>>
+    std::map<uint32_t, std::unique_ptr<sdeventplus::source::Base>>
         deferredTaskSignals_;
 #endif
     bool shuttingDown_ = false;
