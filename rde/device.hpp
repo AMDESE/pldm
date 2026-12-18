@@ -189,10 +189,24 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     void sendBiosGetCommand();
 
     /**
-     * @brief Complete Token READ from APCBDataTable via TaskUpdated (no host PLDM).
-     * @return true if cached APCB data was emitted for this operation.
+     * @brief READ one cached RDE record (Token or DramBootTimePPR).
+     * @return true if the operation was started.
+     */
+    bool sendRecordGetCommand(const std::string& subURI);
+
+    /**
+     * @brief Complete SocConfiguration Token READ from APCBDataTable via
+     *        TaskUpdated (no host PLDM).
+     * @return true if cached data was emitted for this operation.
      */
     bool getAPCBTokenCache(const OperationInfo& opInfo);
+
+    /**
+     * @brief Complete DramBootTimePPR READ from PPRDataTable via TaskUpdated
+     *        (no host PLDM).
+     * @return true if cached data was emitted for this operation.
+     */
+    bool getPPRDataCache(const OperationInfo& opInfo);
 
     /** @brief Emit TaskUpdated from a deferred event source */
     void scheduleTaskSignal(const OperationInfo& opInfo, OpState state);
@@ -330,6 +344,11 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
      */
     static constexpr const char* SocConfigurationTokenURI =
         "Oem/AMD/SocConfiguration/Token";
+    /**
+     * @brief URI for DramBootTimePPR (RDE resource id 3)
+     */
+    static constexpr const char* DramBootTimePPRURI =
+        "Oem/AMD/DramBootTimePPR";
 #endif
     /**
      * @brief Constructs schema resource payload based on discovered resources.
@@ -386,11 +405,20 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     CacheManagerObject* cacheManager_ = nullptr;
     // Signal match for TaskUpdated to track operation completion
     std::unique_ptr<sdbusplus::bus::match_t> taskUpdatedMatch_;
-    // Defer APCB TaskUpdated until after StartRedfishOperation returns to bmcweb
-    std::unique_ptr<sdeventplus::source::Defer> deferredApcbTaskSignal_;
+    // Defer cached Token/PPR READ TaskUpdated until after StartRedfishOperation
+    // returns to bmcweb, keyed by operation ID so concurrent READs don't cancel
+    // each other
+    void scheduleCachedRecordGetSignal(const OperationInfo& opInfo,
+                                       const std::string& payload,
+                                       const char* recordName,
+                                       const char* tableName);
+    std::map<uint32_t, std::unique_ptr<sdeventplus::source::Defer>>
+        deferredApcbTaskSignals_;
     // Deferred TaskUpdated signals, keyed by operation ID
     std::map<uint32_t, std::unique_ptr<sdeventplus::source::Defer>>
         deferredTaskSignals_;
+    // Sub-URI of the in-flight BIOS/PPR prefetch GET
+    std::string biosGetSubURI_;
 #endif
     bool shuttingDown_ = false;
 };
