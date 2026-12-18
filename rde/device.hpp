@@ -25,7 +25,10 @@
 #include <sdbusplus/server/object.hpp>
 #include <sdeventplus/event.hpp>
 #include <sdeventplus/source/event.hpp>
+#include <sdeventplus/source/time.hpp>
 
+#include <chrono>
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -67,6 +70,9 @@ inline std::string rdeOpTaskMatch(const std::string& objPath)
  * @class Device
  * @brief Represents a Redfish-capable device managed via D-Bus.
  */
+// Concurrency value meaning "unlimited" in NegotiateRedfishParameters.
+inline constexpr uint8_t kConcurrencyUnlimited = 0xFF;
+
 class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
 {
   public:
@@ -111,6 +117,28 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     void setManager(Manager* manager);
 
     Manager* getManager() const;
+
+    /**
+     * @brief Effective concurrency limit from NegotiateRedfishParameters.
+     *
+     * Returns min(MCConcurrencySupport, DeviceConcurrencySupport) per
+     * DSP0218 §7.2.5 / §11.1. 0xFF on either side means unlimited.
+     * Until the device has negotiated (device value still 0), limit is 1.
+     */
+    uint8_t getEffectiveConcurrencyLimit() const;
+
+    /**
+     * @brief Count outstanding RDE operations for this device.
+     *
+     * Includes the current opSession_ when non-terminal and any
+     * UPDATE sessions still polling via RDEOperationStatus.
+     */
+    size_t getOutstandingOperationCount() const;
+
+    /**
+     * @brief Whether a new RDE operation may be started for this device.
+     */
+    bool canStartNewOperation() const;
 
 #ifdef OEM_AMD
     /**
@@ -195,7 +223,9 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     bool getAPCBTokenCache(const OperationInfo& opInfo);
 
     /** @brief Emit TaskUpdated from a deferred event source */
-    void scheduleTaskSignal(const OperationInfo& opInfo, OpState state);
+    void scheduleTaskSignal(
+        const OperationInfo& opInfo, OpState state,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
 #endif
 
@@ -362,6 +392,24 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     // UPDATE sessions still polling after opSession_ was reused
     std::list<std::unique_ptr<OperationSession>> pollingSessions_;
     void retainPollingSession();
+
+    // Sessions replaced by a newer operation. The response to a session's
+    // last request (e.g. OperationComplete) can arrive after the
+    // replacement, so a replaced session is kept alive here instead of
+    // being destroyed under its pending callbacks.
+    std::deque<std::unique_ptr<OperationSession>> retiredSessions_;
+    static constexpr size_t maxRetiredSessions = 16;
+
+    /**
+     * @brief Create and start an OperationSession if concurrency allows.
+     * @param enforceLimit false for BMC-internal cache replay operations:
+     *        they skip the limit check and are not counted.
+     * @return false if the concurrency limit was hit (task failed) or setup
+     *         failed; true if OperationInit was sent.
+     */
+    bool startOperationSession(const OperationInfo& opInfo,
+                               bool enforceLimit = true);
+
     Manager* manager_ = nullptr;
 #ifdef OEM_AMD
     std::unique_ptr<sdbusplus::bus::match_t> biosGetTaskUpdatedMatch_;
@@ -389,7 +437,7 @@ class Device : public EntryIfaces, public std::enable_shared_from_this<Device>
     // Defer APCB TaskUpdated until after StartRedfishOperation returns to bmcweb
     std::unique_ptr<sdeventplus::source::Defer> deferredApcbTaskSignal_;
     // Deferred TaskUpdated signals, keyed by operation ID
-    std::map<uint32_t, std::unique_ptr<sdeventplus::source::Defer>>
+    std::map<uint32_t, std::unique_ptr<sdeventplus::source::Base>>
         deferredTaskSignals_;
 #endif
     bool shuttingDown_ = false;

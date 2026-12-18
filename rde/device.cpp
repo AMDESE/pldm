@@ -1,5 +1,9 @@
 #include "device.hpp"
 
+#include "manager.hpp"
+#include "operation_task.hpp"
+
+#include <algorithm>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -7,8 +11,6 @@
 
 #ifdef OEM_AMD
 #include "cache_manager_dbus.hpp"
-#include "manager.hpp"
-#include "operation_task.hpp"
 #include "rde_cache_manager.hpp"
 #include "utils.hpp"
 
@@ -104,6 +106,130 @@ void Device::refreshDeviceInfo()
     deviceUpdated();
 }
 
+uint8_t Device::getEffectiveConcurrencyLimit() const
+{
+    uint8_t mc = metaData_.mcConcurrencySupport;
+    uint8_t device = metaData_.deviceConcurrencySupport;
+
+    // Spec requires > 0; treat 0 MC as serial (1).
+    if (mc == 0)
+    {
+        mc = 1;
+    }
+
+    // Device value stays 0 until NegotiateRedfishParameters completes.
+    if (device == 0)
+    {
+        return 1;
+    }
+
+    if (mc == kConcurrencyUnlimited)
+    {
+        return device;
+    }
+    if (device == kConcurrencyUnlimited)
+    {
+        return mc;
+    }
+    return std::min(mc, device);
+}
+
+size_t Device::getOutstandingOperationCount() const
+{
+    size_t count = 0;
+
+    if (opSession_ && opSession_->countsTowardConcurrency() &&
+        !isTerminalOpState(opSession_->getState()))
+    {
+        ++count;
+    }
+
+    for (const auto& session : pollingSessions_)
+    {
+        if (session && session->countsTowardConcurrency() &&
+            session->isStatusPollActive())
+        {
+            ++count;
+        }
+    }
+
+    return count;
+}
+
+bool Device::canStartNewOperation() const
+{
+    const uint8_t limit = getEffectiveConcurrencyLimit();
+    if (limit == kConcurrencyUnlimited)
+    {
+        return true;
+    }
+    return getOutstandingOperationCount() < limit;
+}
+
+bool Device::startOperationSession(const OperationInfo& opInfo,
+                                   bool enforceLimit)
+{
+    if (enforceLimit && !canStartNewOperation())
+    {
+        error(
+            "RDE: Concurrency limit reached for EID={EID} active={ACTIVE} limit={LIMIT} (mc={MC} device={DEV}) OID={OID}",
+            "EID", static_cast<int>(eid()), "ACTIVE",
+            getOutstandingOperationCount(), "LIMIT",
+            getEffectiveConcurrencyLimit(), "MC",
+            metaData_.mcConcurrencySupport, "DEV",
+            metaData_.deviceConcurrencySupport, "OID", opInfo.operationID);
+        // Not emitted here: this runs inside bmcweb's StartRedfishOperation
+        // call, before bmcweb has the task path and has subscribed, so it
+        // would miss the signal and leave the Redfish task Running forever.
+        // A plain Defer is still too early, so wait a moment.
+        scheduleTaskSignal(opInfo, OpState::OperationFailed,
+                           std::chrono::milliseconds(500));
+        return false;
+    }
+
+    std::shared_ptr<Device> self;
+    try
+    {
+        self = shared_from_this();
+        if (!self)
+        {
+            error("Device::shared_from_this() returned null shared_ptr");
+            return false;
+        }
+    }
+    catch (const std::bad_weak_ptr& e)
+    {
+        error("Device shared_from_this() failed: Msg={MSG}", "MSG", e.what());
+        return false;
+    }
+
+    try
+    {
+        retainPollingSession();
+        opSession_ = std::make_unique<OperationSession>(self, opInfo);
+        if (!opSession_)
+        {
+            error("OperationSession creation failed");
+            return false;
+        }
+        opSession_->setCountsTowardConcurrency(enforceLimit);
+
+        info(
+            "RDE: Starting operation OID={OID} EID={EID} active={ACTIVE}/{LIMIT}",
+            "OID", opInfo.operationID, "EID", static_cast<int>(eid()), "ACTIVE",
+            getOutstandingOperationCount(), "LIMIT",
+            getEffectiveConcurrencyLimit());
+        opSession_->doOperationInit();
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        error("OperationSession setup failed: Msg={MSG}", "MSG", e.what());
+        opSession_.reset();
+        return false;
+    }
+}
+
 void Device::performRDEOperation(const OperationInfo& oipInfo)
 {
     info("Operation Session Started");
@@ -115,41 +241,14 @@ void Device::performRDEOperation(const OperationInfo& oipInfo)
     }
 #endif
 
-    std::shared_ptr<Device> self;
-    try
-    {
-        self = shared_from_this();
-        if (!self)
-        {
-            error("Device::shared_from_this() returned null shared_ptr");
-            return;
-        }
-    }
-    catch (const std::bad_weak_ptr& e)
-    {
-        error("Device shared_from_this() failed: Msg={MSG}", "MSG", e.what());
-        return;
-    }
-
-    try
-    {
-        retainPollingSession();
-        opSession_ = std::make_unique<OperationSession>(self, oipInfo);
-        if (!opSession_)
-        {
-            error("OperationSession creation failed");
-            return;
-        }
-
-        info("Operation is in progress");
-        opSession_->doOperationInit();
-    }
-    catch (const std::exception& e)
-    {
-        error("OperationSession setup failed: Msg={MSG}", "MSG", e.what());
-        opSession_.reset();
-        return;
-    }
+#ifdef OEM_AMD
+    // Operations replayed from the cache are BMC-internal: not gated and
+    // not counted. The limit applies to operations issued via Redfish.
+    const bool enforceLimit = !isReplayOperation(oipInfo);
+#else
+    const bool enforceLimit = true;
+#endif
+    startOperationSession(oipInfo, enforceLimit);
 }
 
 #ifdef OEM_AMD
@@ -256,29 +355,44 @@ void Device::notifyOriginalTasks(std::vector<std::string>& taskPaths,
     taskPaths.clear();
 }
 
-void Device::scheduleTaskSignal(const OperationInfo& opInfo, OpState state)
+void Device::scheduleTaskSignal(const OperationInfo& opInfo, OpState state,
+                                std::chrono::milliseconds delay)
 {
     std::weak_ptr<Device> weakSelf = weak_from_this();
     const uint32_t operationID = opInfo.operationID;
     const std::string taskPath = opInfo.opTaskPath;
     const auto code = static_cast<uint16_t>(state);
 
-    deferredTaskSignals_[operationID] =
-        std::make_unique<sdeventplus::source::Defer>(
-            event_, [weakSelf, operationID, taskPath,
-                     code](sdeventplus::source::EventBase&) {
-                auto self = weakSelf.lock();
-                if (!self)
-                {
-                    return;
-                }
-                const std::string path = taskPath;
-                const uint16_t returnCode = code;
-                // Keep this source alive until the callback returns.
-                auto node = self->deferredTaskSignals_.extract(operationID);
-                emitTaskUpdatedSignal(self->bus_, path, "{}", returnCode,
-                                      self->getManager());
-            });
+    auto emit = [weakSelf, operationID, taskPath, code]() {
+        auto self = weakSelf.lock();
+        if (!self)
+        {
+            return;
+        }
+        const std::string path = taskPath;
+        const uint16_t returnCode = code;
+        // Keep this source alive until the callback returns.
+        auto node = self->deferredTaskSignals_.extract(operationID);
+        emitTaskUpdatedSignal(self->bus_, path, "{}", returnCode,
+                              self->getManager());
+    };
+
+    if (delay.count() == 0)
+    {
+        deferredTaskSignals_[operationID] =
+            std::make_unique<sdeventplus::source::Defer>(
+                event_, [emit](sdeventplus::source::EventBase&) { emit(); });
+        return;
+    }
+
+    // A Defer fires on the next loop iteration, before bmcweb has received
+    // the StartRedfishOperation reply and registered its TaskUpdated match.
+    // Wait briefly so the signal is not lost.
+    using Mono = sdeventplus::Clock<sdeventplus::ClockId::Monotonic>;
+    deferredTaskSignals_[operationID] = std::make_unique<
+        sdeventplus::source::Time<sdeventplus::ClockId::Monotonic>>(
+        event_, Mono(event_).now() + delay, std::chrono::milliseconds(20),
+        [emit](auto&, auto) { emit(); });
 }
 
 bool Device::isReplayOperation(const OperationInfo& opInfo) const
@@ -520,6 +634,9 @@ void Device::replayCachedOperations()
                 }
             });
     }
+
+    // Failed entries from an earlier replay are retried as new operations
+    RDECacheManager::getInstance().resetFailedToPending(deviceUUID());
 
     // Start processing the first cache entry
     processNextCachedOperation();
@@ -920,22 +1037,17 @@ void Device::sendBiosGetCommand()
             self->handleBiosGetTaskSignal(msg, operationID, payloadBuffer);
         });
 
-        std::shared_ptr<Device> self = shared_from_this();
-        retainPollingSession();
-        opSession_ = std::make_unique<OperationSession>(self, opInfo);
-        if (!opSession_)
+        if (!startOperationSession(opInfo, false))
         {
             error(
-                "RDE Cache Replay: Failed to create OperationSession for BIOS GET command, UUID={UUID}",
+                "RDE Cache Replay: Failed to start OperationSession for BIOS GET command, UUID={UUID}",
                 "UUID", deviceUUID());
-
             return;
         }
 
         info(
             "RDE Cache Replay: Sending BIOS GET command for UUID={UUID}, OperationID={OID}",
             "UUID", deviceUUID(), "OID", operationID);
-        opSession_->doOperationInit();
     }
     catch (const std::exception& e)
     {
@@ -1002,17 +1114,6 @@ void Device::sendBiosZeroLengthCommand()
         auto task = std::make_shared<OperationTask>(bus_, opInfo.opTaskPath);
         manager_->registerOperationTask(operationID, task);
 
-        std::shared_ptr<Device> self = shared_from_this();
-        retainPollingSession();
-        opSession_ = std::make_unique<OperationSession>(self, opInfo);
-        if (!opSession_)
-        {
-            error(
-                "RDE Cache Replay: Failed to create OperationSession for BIOS zero length command, UUID={UUID}",
-                "UUID", deviceUUID());
-            return;
-        }
-
         std::string polledOps;
         for (const auto& [polledId, ts] : polledReplayOps_)
         {
@@ -1023,7 +1124,14 @@ void Device::sendBiosZeroLengthCommand()
             "RDE Cache Replay: Sending BIOS zero length command for UUID={UUID}, EID={EID}, OperationID={OID}, to release boot; operations still polled={POLLED}",
             "UUID", deviceUUID(), "EID", static_cast<int>(eid()), "OID",
             operationID, "POLLED", polledOps.empty() ? "none" : polledOps);
-        opSession_->doOperationInit();
+
+        if (!startOperationSession(opInfo, false))
+        {
+            error(
+                "RDE Cache Replay: Failed to start OperationSession for BIOS zero length command, UUID={UUID}",
+                "UUID", deviceUUID());
+            return;
+        }
     }
     catch (const std::exception& e)
     {
@@ -1041,13 +1149,37 @@ void Device::setCacheManager(CacheManagerObject* manager)
 
 void Device::retainPollingSession()
 {
-    pollingSessions_.remove_if(
-        [](const std::unique_ptr<OperationSession>& session) {
-            return !session || !session->isStatusPollActive();
-        });
-    if (opSession_ && opSession_->isStatusPollActive())
+    // Sessions that finished polling are retired, not destroyed: a response
+    // to their last request may still be pending.
+    for (auto it = pollingSessions_.begin(); it != pollingSessions_.end();)
     {
-        pollingSessions_.push_back(std::move(opSession_));
+        if (*it && (*it)->isStatusPollActive())
+        {
+            ++it;
+            continue;
+        }
+        if (*it)
+        {
+            retiredSessions_.push_back(std::move(*it));
+        }
+        it = pollingSessions_.erase(it);
+    }
+
+    if (opSession_)
+    {
+        if (opSession_->isStatusPollActive())
+        {
+            pollingSessions_.push_back(std::move(opSession_));
+        }
+        else
+        {
+            retiredSessions_.push_back(std::move(opSession_));
+        }
+    }
+
+    while (retiredSessions_.size() > maxRetiredSessions)
+    {
+        retiredSessions_.pop_front();
     }
 }
 

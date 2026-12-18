@@ -455,6 +455,10 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
     {
         error("Null PLDM response received from endpoint ID {EID}", "EID",
               eid_);
+        // The device never answered: this session is over whatever happens
+        // next (served from cache, queued, failed). Without a terminal state
+        // it would keep counting against the concurrency limit.
+        updateState(OpState::OperationFailed);
 #ifdef OEM_AMD
         if (dev->getAPCBTokenCache(oipInfo))
         {
@@ -517,6 +521,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
             "Failed to decode handleOperationInitResp response rc:{RC} cc:{CC}",
             "RC", rc, "CC", cc);
         logCompletionCodeError(cc);
+
         // Cached for replay on the next host boot: queued, not failed
         OpState taskState = OpState::OperationFailed;
 #ifdef OEM_AMD
@@ -545,6 +550,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
                      {responsePayload, responsePayloadLength}, false, true);
             std::string decoded = getJsonStrPayload();
             info("Response{STR}", "STR", decoded.c_str());
+            updateState(OpState::OperationCompleted);
             emitTaskUpdatedSignal(
                 dev->getBus(), oipInfo.opTaskPath, decoded.c_str(),
                 static_cast<uint16_t>(OpState::OperationCompleted),
@@ -573,6 +579,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
                             info("MultipartReceive sequence completed");
                             std::string decoded = getJsonStrPayload();
                             info("Response{STR}", "STR", decoded.c_str());
+                            updateState(OpState::OperationCompleted);
                             emitTaskUpdatedSignal(
                                 dev->getBus(), oipInfo.opTaskPath,
                                 decoded.c_str(),
@@ -632,6 +639,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
                         {
                             info("Multipartsend completed");
                             multiPartTransferFlag = false;
+                            updateState(OpState::OperationCompleted);
                             emitTaskUpdatedSignal(
                                 dev->getBus(), oipInfo.opTaskPath, "",
                                 static_cast<uint16_t>(
@@ -689,6 +697,7 @@ void OperationSession::handleOperationInitResp(const pldm_msg* respMsg,
             return;
         }
 
+        updateState(OpState::OperationCompleted);
         emitTaskUpdatedSignal(
             dev->getBus(), oipInfo.opTaskPath, "",
             static_cast<uint16_t>(OpState::OperationCompleted),
